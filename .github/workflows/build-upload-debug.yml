@@ -8,11 +8,11 @@ on:
         required: true
         default: 'master'
       upload_gdrive:
-        description: 'Upload Debug packages to Google Drive'
+        description: 'Upload Debug packages to GitHub Releases of XAI-Medica/remet.debug (input name kept for compatibility)'
         type: boolean
         default: true
       upload_runtime:
-        description: 'Force re-upload static Debug Runtime archives (Win32 & x64) to Google Drive'
+        description: 'Force re-upload static Debug Runtime archives (Win32 & x64) to the debug-runtime release'
         type: boolean
         default: false
       qa_notes:
@@ -34,7 +34,7 @@ jobs:
       QA_NOTES: ${{ inputs.qa_notes || github.event.client_payload.qa_notes || '' }}
       BASE_REF: ${{ inputs.base_ref || github.event.client_payload.base_ref || 'master' }}
       PRIVATE_REPO: "XAI-Medica/Remet"
-      QA_GDRIVE_ROOT_ID: "11S07O-WqCpy6ZhETvp9EUFbeQY0raMAq"
+      QA_RELEASES_REPO: "XAI-Medica/remet.debug"
       OutPut: ${{ github.workspace }}\OutPut
       tmpProj: ${{ github.workspace }}\tmpProj
     steps:
@@ -210,13 +210,8 @@ jobs:
 
           $runtimeWin32Name = "Remet-Debug-Runtime-Win32.7z"
           $runtimeX64Name   = "Remet-Debug-Runtime-x64.7z"
-          if ($env:TARGET_BRANCH -eq "master") {
-            $appWin32Name = "Remet-Debug-App-Win32-$tagName.7z"
-            $appX64Name   = "Remet-Debug-App-x64-$tagName.7z"
-          } else {
-            $appWin32Name = "Remet-Debug-App-Win32-$tagName-$safeBranch-$remetShaShort.7z"
-            $appX64Name   = "Remet-Debug-App-x64-$tagName-$safeBranch-$remetShaShort.7z"
-          }
+          $appWin32Name = "Remet-Debug-App-Win32-$tagName-$safeBranch-$remetShaShort.7z"
+          $appX64Name   = "Remet-Debug-App-x64-$tagName-$safeBranch-$remetShaShort.7z"
 
           $qaPath = "$debugPkgDir\QA_TEST_INSTRUCTIONS.md"
           $diffLabel = if ($resolvedBase) { "$resolvedBase..HEAD" } else { "recent commits" }
@@ -255,8 +250,8 @@ jobs:
               "---"
               ""
               "## Частина 1. Інструкція для людини-тестувальника"
-              "1. **Одноразова база (зовнішні бібліотеки Microsoft/Intel/OpenSSL/CURL/SSH2/ZLib):** завантажте із папки Google Drive ``Distributive/Debug-Runtime/`` потрібний архів (``$runtimeWin32Name`` для Win32 та/або ``$runtimeX64Name`` для x64) і розпакуйте в окрему робочу папку (наприклад ``C:\QA\Remet-Win32\`` і ``C:\QA\Remet-x64\``) — Visual Studio на ПК тестувальника не потрібна."
-              "2. **Оновлення під конкретну збірку (увесь проект REMET: ``Remet.exe``, ``Loader.exe``, ``Plugins\``, ``Common Files\Remet\rmt*.dll``, ``RemetDB.dll``, ``PhotoStimuli\``, шаблони й норми):** завантажте із папки завдання архів ``$appWin32Name`` (і/або ``$appX64Name``) та розпакуйте **поверх** відповідної папки бази із заміною файлів."
+              "1. **Одноразова база (зовнішні бібліотеки Microsoft/Intel/OpenSSL/CURL/SSH2/ZLib):** завантажте з GitHub Release ``debug-runtime`` (репозиторій XAI-Medica/remet.debug) або з Google Drive ``Debug-Runtime/`` потрібний архів (``$runtimeWin32Name`` для Win32 та/або ``$runtimeX64Name`` для x64) і розпакуйте в окрему робочу папку (наприклад ``C:\QA\Remet-Win32\`` і ``C:\QA\Remet-x64\``) — Visual Studio на ПК тестувальника не потрібна."
+              "2. **Оновлення під конкретну збірку (увесь проект REMET: ``Remet.exe``, ``Loader.exe``, ``Plugins\``, ``Common Files\Remet\rmt*.dll``, ``RemetDB.dll``, ``PhotoStimuli\``, шаблони й норми):** завантажте з релізу завдання (або папки Google Drive) архів ``$appWin32Name`` (і/або ``$appX64Name``) та розпакуйте **поверх** відповідної папки бази із заміною файлів."
               "3. Перевірте запуск виконуваних файлів у корені розпакованої папки відповідної розрядності."
               "4. Протестуйте функціональність, зазначену у розділах **«Нотатки розробника»** та **«Коміти у збірці»** вище, а також суміжні сценарії."
               ""
@@ -468,213 +463,89 @@ jobs:
           Write-Host "Split Debug packages prepared successfully."
 
       # -----------------------------------------------------------------------
-      # Upload Debug (.7z + QA_TEST_INSTRUCTIONS.md) to Private Google Drive & Share
+      # Upload Debug (.7z + QA_TEST_INSTRUCTIONS.md) to GitHub Releases of private XAI-Medica/remet.debug
       # -----------------------------------------------------------------------
-      - name: Upload Debug to Google Drive
+      - name: Upload Debug to GitHub Release (remet.debug)
         if: env.DO_UPLOAD_GDRIVE == 'true'
         shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.RELEASES_REPO_TOKEN }}
         run: |
-          if (-not "${{ secrets.RCLONE_REMOTE_CONFIG_B64 }}") {
-            Write-Warning "RCLONE_REMOTE_CONFIG_B64 is not set - skipping GDrive upload"
-            return
+          if (-not $env:GH_TOKEN) {
+            Write-Error "CRITICAL: 'RELEASES_REPO_TOKEN' secret is missing!"
+            exit 1
           }
-
-          Write-Host "Setting up rclone..."
-          Invoke-WebRequest -Uri "https://downloads.rclone.org/rclone-current-windows-amd64.zip" -OutFile "rclone.zip"
-          Expand-Archive -Path rclone.zip -DestinationPath . -Force
-          $rcloneExe = (Get-ChildItem -Path . -Filter "rclone.exe" -Recurse | Select-Object -First 1).FullName
-
-          $rcloneConfigDir = "$env:USERPROFILE\.config\rclone"
-          New-Item -ItemType Directory -Path $rcloneConfigDir -Force | Out-Null
-          $bytes = [Convert]::FromBase64String("${{ secrets.RCLONE_REMOTE_CONFIG_B64 }}")
-          [IO.File]::WriteAllBytes("$rcloneConfigDir\rclone.conf", $bytes)
-
+          $repo = $env:QA_RELEASES_REPO
           $tagName = if ($env:RELEASE_TAG) { $env:RELEASE_TAG } else { "latest" }
-          $env:RCLONE_DRIVE_ROOT_FOLDER_ID = $env:QA_GDRIVE_ROOT_ID
           $shaSuffix = if ($env:REMET_SHA_SHORT) { "-$env:REMET_SHA_SHORT" } else { "" }
-          $destSubdir = if ($env:TARGET_BRANCH -eq "master") {
-            "$tagName$shaSuffix"
-          } else {
-            "$tagName/QA-$env:SAFE_BRANCH$shaSuffix"
-          }
-          $destPath = "gdrive:$destSubdir"
-          $runtimeDestPath = "gdrive:Debug-Runtime"
+          $qaTag = "$tagName-QA-$env:SAFE_BRANCH$shaSuffix"
+          $rtTag = "debug-runtime"
 
-          Write-Host "Target Google Drive root folder ID: $env:QA_GDRIVE_ROOT_ID"
-          Write-Host "Target Google Drive QA directory: $destPath"
-          Write-Host "Uploading App packages ($env:APP_WIN32_NAME, $env:APP_X64_NAME) & QA_TEST_INSTRUCTIONS.md..."
-          & $rcloneExe copy "$env:APP_WIN32_PATH" "$destPath" --progress --checksum
+          # --- Release notes (CI build passport) ---
+          $notesPath = "$env:RUNNER_TEMP\release_notes.md"
+          $notes = @(
+            "## QA / Debug-збірка REMET $env:APP_VERSION"
+            "- **Гілка:** ``$env:TARGET_BRANCH``"
+            "- **Коміт:** ``$env:REMET_SHA_FULL``"
+            "- **Діапазон змін (base_ref):** ``$env:BASE_REF``"
+            "- **Архіви збірки (розпаковувати поверх бази Debug Runtime):**"
+            "  - Win32: ``$env:APP_WIN32_NAME`` ($env:APP_WIN32_SIZE)"
+            "  - x64: ``$env:APP_X64_NAME`` ($env:APP_X64_SIZE)"
+            "- **Статична база Debug Runtime (1 раз):** release [``$rtTag``](https://github.com/$repo/releases/tag/$rtTag) — ``$env:RUNTIME_WIN32_NAME``, ``$env:RUNTIME_X64_NAME``"
+            "- **Інструкція:** ``QA_TEST_INSTRUCTIONS.md`` (у вкладеннях)"
+            "- **CI Run:** https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          )
+          if ($env:QA_NOTES) { $notes += "- **Нотатки розробника:** $env:QA_NOTES" }
+          [System.IO.File]::WriteAllText($notesPath, ($notes -join "`n") + "`n", (New-Object System.Text.UTF8Encoding($false)))
+
+          # --- QA release (create or refresh) ---
+          $title = "QA $env:APP_VERSION - $env:TARGET_BRANCH @ $env:REMET_SHA_SHORT"
+          gh release view $qaTag --repo $repo *> $null
+          if ($LASTEXITCODE -eq 0) {
+            Write-Host "Release $qaTag exists - updating notes and re-uploading assets."
+            gh release edit $qaTag --repo $repo --title "$title" --notes-file $notesPath --prerelease
+          } else {
+            gh release create $qaTag --repo $repo --title "$title" --notes-file $notesPath --prerelease
+          }
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & $rcloneExe copy "$env:APP_X64_PATH" "$destPath" --progress --checksum
+
+          $assets = @($env:APP_WIN32_PATH, $env:APP_X64_PATH, $env:QA_INSTRUCTIONS_PATH)
+          if ($env:QMS_TEMPLATE_PATH -and (Test-Path $env:QMS_TEMPLATE_PATH)) { $assets += $env:QMS_TEMPLATE_PATH }
+          $buildInfo = Join-Path (Split-Path $env:QA_INSTRUCTIONS_PATH -Parent) "build-info.txt"
+          if (Test-Path $buildInfo) { $assets += $buildInfo }
+          Write-Host "Uploading QA assets to release $qaTag..."
+          gh release upload $qaTag @assets --repo $repo --clobber
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & $rcloneExe copy "$env:QA_INSTRUCTIONS_PATH" "$destPath" --progress --checksum
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if ($env:QMS_TEMPLATE_PATH -and (Test-Path $env:QMS_TEMPLATE_PATH)) {
-            & $rcloneExe copy "$env:QMS_TEMPLATE_PATH" "$destPath" --progress --checksum
+
+          # --- Static Debug Runtime release (upload only when missing or forced) ---
+          $rtExisting = @()
+          gh release view $rtTag --repo $repo *> $null
+          if ($LASTEXITCODE -eq 0) {
+            $rtExisting = @(gh release view $rtTag --repo $repo --json assets --jq ".assets[].name")
+          } else {
+            gh release create $rtTag --repo $repo --title "Debug Runtime (static external components)" --notes "Static external Debug runtime (MSVC/MFC/UCRT/Intel OpenMP/OpenSSL/ZLib/libcurl/libssh2). Unpack once per architecture, then unpack the App archive over it." --prerelease
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
-
-          $existingRuntimeFiles = @()
-          try {
-            $existingRuntimeFiles = @(& $rcloneExe lsf --quiet "$runtimeDestPath" 2>$null | ForEach-Object { $_.Trim() })
-          } catch {}
-          $needWin32Rt = ($env:DO_UPLOAD_RUNTIME -eq "true") -or ($existingRuntimeFiles -notcontains $env:RUNTIME_WIN32_NAME)
-          $needX64Rt   = ($env:DO_UPLOAD_RUNTIME -eq "true") -or ($existingRuntimeFiles -notcontains $env:RUNTIME_X64_NAME)
-
-          if ($needWin32Rt) {
-            Write-Host "Uploading $env:RUNTIME_WIN32_NAME to $runtimeDestPath..."
-            & $rcloneExe copy "$env:RUNTIME_WIN32_PATH" "$runtimeDestPath" --progress --checksum
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          } else {
-            Write-Host "Static $env:RUNTIME_WIN32_NAME already exists in $runtimeDestPath (skipping upload; pass upload_runtime=true to refresh)."
-          }
-
-          if ($needX64Rt) {
-            Write-Host "Uploading $env:RUNTIME_X64_NAME to $runtimeDestPath..."
-            & $rcloneExe copy "$env:RUNTIME_X64_PATH" "$runtimeDestPath" --progress --checksum
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          } else {
-            Write-Host "Static $env:RUNTIME_X64_NAME already exists in $runtimeDestPath (skipping upload; pass upload_runtime=true to refresh)."
-          }
-
-          function Get-GDriveFolderId {
-            param([string]$RcloneBin, [string]$RemotePath)
-            $raw = (& $RcloneBin lsjson --stat --quiet "$RemotePath" 2>$null) -join "`n"
-            if (-not [string]::IsNullOrWhiteSpace($raw)) {
-              try {
-                $obj = $raw | ConvertFrom-Json
-                if ($obj.ID) { return $obj.ID }
-              } catch {}
-            }
-            $slashIdx = $RemotePath.LastIndexOf('/')
-            $colonIdx = $RemotePath.IndexOf(':')
-            if ($slashIdx -gt 0) {
-              $parent = $RemotePath.Substring(0, $slashIdx)
-              $leaf = $RemotePath.Substring($slashIdx + 1)
-            } elseif ($colonIdx -ge 0) {
-              $parent = $RemotePath.Substring(0, $colonIdx + 1)
-              $leaf = $RemotePath.Substring($colonIdx + 1)
+          foreach ($rt in @(@($env:RUNTIME_WIN32_NAME, $env:RUNTIME_WIN32_PATH), @($env:RUNTIME_X64_NAME, $env:RUNTIME_X64_PATH))) {
+            if (($env:DO_UPLOAD_RUNTIME -eq "true") -or ($rtExisting -notcontains $rt[0])) {
+              Write-Host "Uploading $($rt[0]) to $rtTag..."
+              gh release upload $rtTag $rt[1] --repo $repo --clobber
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             } else {
-              return ""
+              Write-Host "Static $($rt[0]) already in $rtTag (skipping; pass upload_runtime=true to refresh)."
             }
-            if ($leaf) {
-              $listRaw = (& $RcloneBin lsjson --dirs-only --quiet "$parent" 2>$null) -join "`n"
-              if (-not [string]::IsNullOrWhiteSpace($listRaw)) {
-                try {
-                  $items = @($listRaw | ConvertFrom-Json)
-                  $match = $items | Where-Object { $_.Name -eq $leaf } | Select-Object -First 1
-                  if ($match -and $match.ID) { return $match.ID }
-                } catch {}
-              }
-            }
-            return ""
           }
 
-          function Share-GDriveFolder {
-            param([string]$FolderId, [string]$Label, [string[]]$Emails, [hashtable]$Headers)
-            $resList = @()
-            if (-not $FolderId) { return $resList }
-            $existingPerms = @{}
-            try {
-              $permResp = Invoke-RestMethod -Method Get -Uri "https://www.googleapis.com/drive/v3/files/$FolderId/permissions?supportsAllDrives=true&fields=permissions(id,emailAddress,role)" -Headers $Headers
-              foreach ($p in $permResp.permissions) {
-                if ($p.emailAddress) { $existingPerms[$p.emailAddress.ToLowerInvariant()] = $p }
-              }
-            } catch {
-              Write-Warning "Could not list existing permissions on ${Label}: $_"
-            }
-
-            foreach ($email in $Emails) {
-              $cur = $existingPerms[$email.ToLowerInvariant()]
-              if ($cur -and ($cur.role -in @("owner", "organizer", "fileOrganizer", "writer"))) {
-                $resList += "$email ($($cur.role))"
-                continue
-              }
-              try {
-                if ($cur -and $cur.id) {
-                  $patchBody = @{ role = "writer" } | ConvertTo-Json
-                  Invoke-RestMethod -Method Patch -Uri "https://www.googleapis.com/drive/v3/files/$FolderId/permissions/$($cur.id)?supportsAllDrives=true" -Headers $Headers -Body $patchBody -ContentType "application/json" | Out-Null
-                } else {
-                  $postBody = @{ type = "user"; role = "writer"; emailAddress = $email } | ConvertTo-Json
-                  Invoke-RestMethod -Method Post -Uri "https://www.googleapis.com/drive/v3/files/$FolderId/permissions?supportsAllDrives=true&sendNotificationEmail=false" -Headers $Headers -Body $postBody -ContentType "application/json" | Out-Null
-                }
-                Write-Host "Granted 'writer' access on $Label folder to $email"
-                $resList += "$email (writer)"
-              } catch {
-                Write-Warning "Failed to grant writer access on $Label to ${email}: $_"
-              }
-            }
-            return $resList
-          }
-
-          $folderUrl = ""
-          $runtimeFolderUrl = ""
-          $sharedList = @()
-          try {
-            $shareFile = ".github/QA_DRIVE_SHARE_EMAILS"
-            $shareEmails = @()
-            if (Test-Path $shareFile) {
-              $shareEmails = @(Get-Content $shareFile -Encoding utf8 |
-                ForEach-Object { ($_ -split '#', 2)[0].Trim() } |
-                Where-Object { $_ -match '^[^@\s]+@[^@\s]+\.[^@\s]+$' } |
-                Select-Object -Unique)
-            } else {
-              Write-Warning "$shareFile not found; skipping automatic Google Drive sharing."
-            }
-
-            $qaFolderId = Get-GDriveFolderId -RcloneBin $rcloneExe -RemotePath $destPath
-            $rtFolderId = Get-GDriveFolderId -RcloneBin $rcloneExe -RemotePath $runtimeDestPath
-            if ($qaFolderId) {
-              $folderUrl = "https://drive.google.com/drive/folders/$qaFolderId"
-              Write-Host "Google Drive QA folder URL: $folderUrl"
-            } else {
-              Write-Warning "Could not resolve Google Drive folder ID for $destPath"
-            }
-            if ($rtFolderId) {
-              $runtimeFolderUrl = "https://drive.google.com/drive/folders/$rtFolderId"
-              Write-Host "Google Drive Debug-Runtime folder URL: $runtimeFolderUrl"
-            } else {
-              Write-Warning "Could not resolve Google Drive folder ID for $runtimeDestPath"
-            }
-
-            $confText = Get-Content "$rcloneConfigDir\rclone.conf" -Raw
-            if ($shareEmails.Count -gt 0 -and ($confText -match '(?ms)^\[gdrive\].*?^token\s*=\s*(\{[^\r\n]+\})')) {
-              $tokenObj = $matches[1] | ConvertFrom-Json
-              $accessToken = $tokenObj.access_token
-              if ($accessToken) {
-                Write-Host "::add-mask::$accessToken"
-                $gdriveHeaders = @{
-                  Authorization = "Bearer $accessToken"
-                  Accept        = "application/json"
-                }
-                if ($qaFolderId) {
-                  $sharedList = Share-GDriveFolder -FolderId $qaFolderId -Label "QA" -Emails $shareEmails -Headers $gdriveHeaders
-                }
-                if ($rtFolderId) {
-                  $rtShared = Share-GDriveFolder -FolderId $rtFolderId -Label "Debug-Runtime" -Emails $shareEmails -Headers $gdriveHeaders
-                  if ($sharedList.Count -eq 0) { $sharedList = $rtShared }
-                }
-              }
-            }
-          } catch {
-            Write-Warning "Could not resolve Google Drive folder ID or share folder: $_"
-          }
-
-          "GDRIVE_DEST_SUBDIR=$destSubdir" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          "GDRIVE_FOLDER_URL=$folderUrl" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          "GDRIVE_RUNTIME_FOLDER_URL=$runtimeFolderUrl" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          "GDRIVE_SHARED_EMAILS=$($sharedList -join ', ')" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-
-          # Cleanup rclone config & env
-          Remove-Item Env:RCLONE_DRIVE_ROOT_FOLDER_ID -ErrorAction SilentlyContinue
-          Remove-Item "$rcloneConfigDir\rclone.conf" -Force -ErrorAction SilentlyContinue
-          Write-Host "Google Drive upload completed successfully!"
+          "QA_RELEASE_TAG=$qaTag" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "QA_RELEASE_URL=https://github.com/$repo/releases/tag/$qaTag" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "QA_RUNTIME_URL=https://github.com/$repo/releases/tag/$rtTag" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "QA release: https://github.com/$repo/releases/tag/$qaTag"
 
       # -----------------------------------------------------------------------
-      # Record Google Drive Folder & Share Status in Private Remet Commit Comment
+      # Record release link in Private Remet Commit Comment
       # -----------------------------------------------------------------------
-      - name: Record QA Google Drive Link in Private Commit
-        if: env.REMET_SHA_FULL != '' && env.DO_UPLOAD_GDRIVE == 'true'
+      - name: Record QA Release Link in Private Commit
+        if: env.REMET_SHA_FULL != '' && env.QA_RELEASE_URL != ''
         shell: pwsh
         env:
           PRIVATE_TOKEN: ${{ secrets.PRIVATE_REPO_TOKEN }}
@@ -683,60 +554,37 @@ jobs:
             Authorization = "Bearer $env:PRIVATE_TOKEN"
             Accept = "application/vnd.github.v3+json"
           }
-          $shaSuffix = if ($env:REMET_SHA_SHORT) { "-$env:REMET_SHA_SHORT" } else { "" }
-          $gdriveSubdir = if ($env:GDRIVE_DEST_SUBDIR) {
-            "$env:GDRIVE_DEST_SUBDIR (root https://drive.google.com/drive/folders/$env:QA_GDRIVE_ROOT_ID)"
-          } elseif ($env:TARGET_BRANCH -eq "master") {
-            "$env:RELEASE_TAG$shaSuffix (root https://drive.google.com/drive/folders/$env:QA_GDRIVE_ROOT_ID)"
-          } else {
-            "$env:RELEASE_TAG/QA-$env:SAFE_BRANCH$shaSuffix (root https://drive.google.com/drive/folders/$env:QA_GDRIVE_ROOT_ID)"
-          }
           $noteLines = @(
-            "### QA / Debug-збірка (Google Drive, роздільні Runtime + App Win32/x64)"
+            "### QA / Debug-збірка (GitHub Release, роздільні Runtime + App Win32/x64)"
             "- **Гілка:** ``$env:TARGET_BRANCH``"
             "- **Версія ПЗ:** ``$env:APP_VERSION``"
             "- **Легкі архіви збірки (без пароля):**"
             "  - Win32: ``$env:APP_WIN32_NAME`` ($env:APP_WIN32_SIZE)"
             "  - x64: ``$env:APP_X64_NAME`` ($env:APP_X64_SIZE)"
             "- **Статична база Debug Runtime (розпакувати 1 раз):** ``$env:RUNTIME_WIN32_NAME`` ($env:RUNTIME_WIN32_SIZE), ``$env:RUNTIME_X64_NAME`` ($env:RUNTIME_X64_SIZE)"
-            "- **Google Drive (папка збірки, інструкцій та звітів QA):** ``$gdriveSubdir``"
-          )
-          if ($env:GDRIVE_FOLDER_URL) {
-            $noteLines += "- **Посилання на папку QA:** $($env:GDRIVE_FOLDER_URL)"
-          }
-          if ($env:GDRIVE_RUNTIME_FOLDER_URL) {
-            $noteLines += "- **Посилання на папку Debug-Runtime:** $($env:GDRIVE_RUNTIME_FOLDER_URL)"
-          }
-          if ($env:GDRIVE_SHARED_EMAILS) {
-            $noteLines += "- **Доступ надано (читання/запис):** $($env:GDRIVE_SHARED_EMAILS)"
-          }
-          $noteLines += "- **CI Run:** https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}"
-
-          $jarvisFolder = if ($env:GDRIVE_FOLDER_URL) { $env:GDRIVE_FOLDER_URL } else { $gdriveSubdir }
-          $jarvisForm = @(
+            "- **QA release (збірка, інструкція):** $env:QA_RELEASE_URL"
+            "- **Debug-Runtime release:** $env:QA_RUNTIME_URL"
+            "- **CI Run:** https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+            ""
+            "### Готова форма для @xai_jv_7k2_bot (/software -> REMET)"
+            '```text'
             "Версія: $env:APP_VERSION"
-            "Папка з пакетом (посилання на Google Drive): $jarvisFolder"
+            "Папка з пакетом (посилання): $env:QA_RELEASE_URL  (скопіювати файли на Google Drive вручну)"
             "Що змінено / що перевірити: $env:JARVIS_SUMMARY"
             "Тест з приладом (так/ні): $env:JARVIS_NEEDS_DEVICE"
             "Підстава (Issue, рекламація, вимога): $env:JARVIS_BASIS"
-          ) -join "`n"
-          $noteLines += ""
-          $noteLines += '### Готова форма для @xai_jv_7k2_bot (/software -> REMET)'
-          $noteLines += '```text'
-          $noteLines += $jarvisForm
-          $noteLines += '```'
-
+            '```'
+          )
           $summaryText = ($noteLines -join "`n") + "`n"
           if ($env:GITHUB_STEP_SUMMARY) {
             [System.IO.File]::AppendAllText($env:GITHUB_STEP_SUMMARY, $summaryText, (New-Object System.Text.UTF8Encoding($false)))
           }
-
           $body = @{ body = ($noteLines -join "`n") } | ConvertTo-Json -Depth 3
           try {
             Invoke-RestMethod -Method Post -Uri "https://api.github.com/repos/$env:PRIVATE_REPO/commits/$env:REMET_SHA_FULL/comments" -Headers $headers -Body ([System.Text.Encoding]::UTF8.GetBytes($body)) -ContentType "application/json; charset=utf-8" | Out-Null
-            Write-Host "Recorded QA Google Drive link on private commit $env:REMET_SHA_SHORT"
+            Write-Host "Recorded QA release link on private commit $env:REMET_SHA_SHORT"
           } catch {
-            Write-Warning "Could not post QA Google Drive comment to private commit $($env:REMET_SHA_SHORT): $_"
+            Write-Warning "Could not post QA release comment to private commit $($env:REMET_SHA_SHORT): $_"
           }
 
       - name: Clean Workspace
