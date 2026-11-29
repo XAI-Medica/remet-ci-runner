@@ -31,6 +31,29 @@ jobs:
           token: ${{ secrets.PRIVATE_REPO_TOKEN }}
           ref: ${{ env.TARGET_BRANCH }}
 
+      - name: Tag previous version on current commit
+        shell: pwsh
+        run: |
+          $wxi = Get-ChildItem -Path . -Recurse -Filter Version_Include_var.wxi | Select-Object -First 1
+          if (-not $wxi -or ((Get-Content $wxi.FullName -Raw) -notmatch '<\?define\s+version=(\d+\.\d+\.\d+\.\d+)')) {
+            Write-Error "Cannot read current version from Version_Include_var.wxi"
+            exit 1
+          }
+          $prev = $matches[1]
+          $tag = "v$prev"
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git fetch --tags --quiet
+          if (git tag -l $tag) {
+            Write-Warning "Tag $tag already exists - skipping"
+          } else {
+            git tag -a $tag -m "Version $prev (last commit before increment)"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            git push origin $tag
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            Write-Host "Tagged current commit as $tag"
+          }
+          "PREV_VERSION=$prev" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
       - name: Increment 3rd Digit
         shell: pwsh
         run: |
