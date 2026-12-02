@@ -1,0 +1,166 @@
+# Copy this file to the PUBLIC runner repository:
+#   XAI-Medica/remet-ci-runner -> .github/workflows/cleanup-workflow-runs.yml
+#
+# Required secret in XAI-Medica/remet-ci-runner:
+#   PRIVATE_REPO_TOKEN
+#     - Contents: Read on XAI-Medica/Remet (to read .github/config/cleanup-workflow-runs.json)
+#     - Actions: Read & write on all target XAI-Medica repositories
+
+name: Cleanup Old Workflow Runs
+
+on:
+  workflow_dispatch:
+    inputs:
+      days:
+        description: 'Delete workflow runs older than this many days'
+        required: false
+        type: string
+        default: '7'
+      dry_run:
+        description: 'Dry run (count matching runs without deleting)'
+        required: false
+        type: boolean
+        default: false
+  schedule:
+    - cron: '0 3 * * 0' # Weekly on Sunday at 03:00 UTC
+
+jobs:
+  cleanup:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fetch confidential project list and cleanup old runs
+        shell: pwsh
+        env:
+          TOKEN: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          INPUT_DAYS: ${{ inputs.days }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          CONFIG_REPO: 'XAI-Medica/Remet'
+          CONFIG_PATH: '.github/config/cleanup-workflow-runs.json'
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          if (-not $env:TOKEN) {
+            Write-Error "Secret 'PRIVATE_REPO_TOKEN' is missing in this repository."
+            exit 1
+          }
+
+          $headers = @{
+            Authorization          = "Bearer $env:TOKEN"
+            Accept                 = "application/vnd.github+json"
+            'X-GitHub-Api-Version' = "2022-11-28"
+          }
+
+          # 1. Fetch confidential config from private Remet repo
+          $configUrl = "https://api.github.com/repos/$env:CONFIG_REPO/contents/$env:CONFIG_PATH"
+          $configResp = Invoke-RestMethod -Method Get -Uri $configUrl -Headers $headers
+          $rawJson = [System.Text.Encoding]::UTF8.GetString(
+            [System.Convert]::FromBase64String(($configResp.content -replace '\s', ''))
+          )
+          $config = $rawJson | ConvertFrom-Json
+
+          # 2. Resolve retention days (input -> config default -> 7)
+          $daysRaw = if (-not [string]::IsNullOrWhiteSpace($env:INPUT_DAYS)) {
+            $env:INPUT_DAYS
+          } elseif ($config.default_retention_days) {
+            "$($config.default_retention_days)"
+          } else {
+            "7"
+          }
+
+          $retentionDays = 0
+          if (-not [int]::TryParse($daysRaw, [ref]$retentionDays) -or $retentionDays -lt 1) {
+            Write-Error "Invalid retention days '$daysRaw'. Must be an integer >= 1."
+            exit 1
+          }
+
+          $isDryRun = ("$env:DRY_RUN".ToLowerInvariant() -eq 'true')
+          $cutoffUtc = (Get-Date).ToUniversalTime().AddDays(-$retentionDays)
+          $createdQueryDate = $cutoffUtc.AddDays(1).ToString('yyyy-MM-dd')
+
+          $projects = @($config.projects | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+          if ($projects.Count -eq 0) {
+            Write-Warning "No projects configured in $env:CONFIG_PATH."
+            exit 0
+          }
+
+          # 3. Mask all project identifiers immediately so public logs never leak private repo names
+          foreach ($proj in $projects) {
+            Write-Host "::add-mask::$proj"
+            $parts = $proj -split '/', 2
+            if ($parts.Count -eq 2 -and -not [string]::IsNullOrWhiteSpace($parts[1])) {
+              Write-Host "::add-mask::$($parts[1])"
+            }
+          }
+
+          Write-Host "Retention: $retentionDays days (cutoff UTC: $($cutoffUtc.ToString('o'))), DryRun: $isDryRun, Projects: $($projects.Count)"
+
+          $activeStatuses = @('in_progress', 'queued', 'waiting', 'requested', 'pending')
+          $summaryLines = @(
+            "### 🧹 Workflow Run Cleanup Summary",
+            "",
+            "- **Retention**: $retentionDays days (before ``$($cutoffUtc.ToString('yyyy-MM-dd HH:mm:ss')) UTC``)",
+            "- **Dry Run**: ``$isDryRun``",
+            "- **Projects Processed**: $($projects.Count)",
+            "",
+            "| Target | Matching Runs | Deleted | Status |",
+            "| --- | ---: | ---: | --- |"
+          )
+
+          $totalDeleted = 0
+          $hasErrors = $false
+
+          for ($i = 0; $i -lt $projects.Count; $i++) {
+            $proj = $projects[$i].Trim()
+            $label = "Project #$($i + 1)"
+            $matchingIds = [System.Collections.Generic.List[long]]::new()
+            $deletedCount = 0
+
+            try {
+              # Collect all matching run IDs before deleting to avoid pagination shifts
+              $page = 1
+              while ($true) {
+                $listUrl = "https://api.github.com/repos/$proj/actions/runs?created=%3C$createdQueryDate&per_page=100&page=$page"
+                $resp = Invoke-RestMethod -Method Get -Uri $listUrl -Headers $headers
+                $runs = @($resp.workflow_runs)
+                if ($runs.Count -eq 0) { break }
+
+                foreach ($run in $runs) {
+                  if ($activeStatuses -contains $run.status) { continue }
+                  $createdAt = [DateTimeOffset]::Parse($run.created_at).UtcDateTime
+                  if ($createdAt -lt $cutoffUtc) {
+                    $matchingIds.Add([long]$run.id)
+                  }
+                }
+
+                if ($runs.Count -lt 100) { break }
+                $page++
+              }
+
+              if (-not $isDryRun) {
+                foreach ($runId in $matchingIds) {
+                  $delUrl = "https://api.github.com/repos/$proj/actions/runs/$runId"
+                  Invoke-RestMethod -Method Delete -Uri $delUrl -Headers $headers | Out-Null
+                  $deletedCount++
+                }
+              }
+
+              $totalDeleted += $deletedCount
+              $statusText = if ($isDryRun) { "Dry run OK" } else { "OK" }
+              Write-Host "$label : matching=$($matchingIds.Count), deleted=$deletedCount ($statusText)"
+              $summaryLines += "| $label | $($matchingIds.Count) | $deletedCount | $statusText |"
+            }
+            catch {
+              $hasErrors = $true
+              Write-Warning "$label failed: $($_.Exception.Message)"
+              $summaryLines += "| $label | $($matchingIds.Count) | $deletedCount | Error |"
+            }
+          }
+
+          $summaryLines += ""
+          $summaryLines += "**Total Deleted**: $totalDeleted"
+          ($summaryLines -join "`n") >> $env:GITHUB_STEP_SUMMARY
+
+          if ($hasErrors) {
+            Write-Error "One or more projects failed during cleanup."
+            exit 1
+          }
