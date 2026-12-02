@@ -77,19 +77,30 @@ jobs:
           $cutoffUtc = (Get-Date).ToUniversalTime().AddDays(-$retentionDays)
           $createdQueryDate = $cutoffUtc.AddDays(1).ToString('yyyy-MM-dd')
 
-          $projects = @($config.projects | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+          $projects = @()
+          foreach ($entry in @($config.projects)) {
+            if ($entry -is [string]) {
+              $r = $entry.Trim()
+              if (-not [string]::IsNullOrWhiteSpace($r)) {
+                $shortName = ($r -split '/', 2)[-1]
+                $projects += [PSCustomObject]@{ repo = $r; name = $shortName }
+              }
+            }
+            elseif ($null -ne $entry -and -not [string]::IsNullOrWhiteSpace($entry.repo)) {
+              $r = "$($entry.repo)".Trim()
+              $n = if (-not [string]::IsNullOrWhiteSpace($entry.name)) { "$($entry.name)".Trim() } else { ($r -split '/', 2)[-1] }
+              $projects += [PSCustomObject]@{ repo = $r; name = $n }
+            }
+          }
+
           if ($projects.Count -eq 0) {
             Write-Warning "No projects configured in $env:CONFIG_PATH."
             exit 0
           }
 
-          # 3. Mask all project identifiers immediately so public logs never leak private repo names
-          foreach ($proj in $projects) {
-            Write-Host "::add-mask::$proj"
-            $parts = $proj -split '/', 2
-            if ($parts.Count -eq 2 -and -not [string]::IsNullOrWhiteSpace($parts[1])) {
-              Write-Host "::add-mask::$($parts[1])"
-            }
+          # 3. Mask exact repository slugs so public logs never leak private XAI-Medica/<repo> paths
+          foreach ($p in $projects) {
+            Write-Host "::add-mask::$($p.repo)"
           }
 
           Write-Host "Retention: $retentionDays days (cutoff UTC: $($cutoffUtc.ToString('o'))), DryRun: $isDryRun, Projects: $($projects.Count)"
@@ -110,8 +121,9 @@ jobs:
           $hasErrors = $false
 
           for ($i = 0; $i -lt $projects.Count; $i++) {
-            $proj = $projects[$i].Trim()
-            $label = "Project #$($i + 1)"
+            $proj = $projects[$i].repo
+            $briefName = $projects[$i].name
+            $label = "#$($i + 1) — $briefName"
             $matchingIds = [System.Collections.Generic.List[long]]::new()
             $deletedCount = 0
 
