@@ -39,6 +39,7 @@ jobs:
       BASE_REF: ${{ inputs.base_ref || github.event.client_payload.base_ref || 'master' }}
       PRIVATE_REPO: "XAI-Medica/Remet"
       QA_RELEASES_REPO: "XAI-Medica/remet.debug"
+      QA_GDRIVE_ROOT_ID: "11S07O-WqCpy6ZhETvp9EUFbeQY0raMAq"
       OutPut: ${{ github.workspace }}\OutPut
       tmpProj: ${{ github.workspace }}\tmpProj
     steps:
@@ -176,6 +177,16 @@ jobs:
 
           $remetShaFull = (git rev-parse HEAD).Trim()
           $remetShaShort = (git rev-parse --short HEAD).Trim()
+          $startShaShort = ""
+          if ($resolvedBase) {
+            $startShaShort = (git rev-parse --short $resolvedBase 2>$null | Select-Object -First 1)
+            if ($startShaShort) { $startShaShort = $startShaShort.Trim() }
+          }
+          if (-not $startShaShort) {
+            $startShaShort = (git rev-parse --short "HEAD~1" 2>$null | Select-Object -First 1)
+            if ($startShaShort) { $startShaShort = $startShaShort.Trim() }
+          }
+          $qaFolderName = if ($startShaShort) { "${tagName}_${startShaShort}-${remetShaShort}" } else { "${tagName}_${remetShaShort}" }
           $buildDate = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
           $safeBranch = $env:TARGET_BRANCH -replace '[^a-zA-Z0-9._-]', '-'
 
@@ -222,7 +233,6 @@ jobs:
           $runtimeX64Name   = "Remet-Debug-Runtime-x64.7z"
           $appWin32Name = "Remet-Debug-App-Win32-$tagName-$safeBranch-$remetShaShort.7z"
           $appX64Name   = "Remet-Debug-App-x64-$tagName-$safeBranch-$remetShaShort.7z"
-          $releaseInstallerName = "Remet-Release-Installer-$tagName-$safeBranch-$remetShaShort.7z"
 
           $qaPath = "$debugPkgDir\QA_TEST_INSTRUCTIONS.md"
           $diffLabel = if ($resolvedBase) { "$resolvedBase..HEAD" } else { "recent commits" }
@@ -233,10 +243,11 @@ jobs:
             "- **Версія ПЗ:** ``$version``"
             "- **Коміт Remet:** ``$remetShaFull`` (``$remetShaShort``)"
             "- **Діапазон змін:** ``$diffLabel``"
+            "- **Папка QA на Google Drive:** ``$qaFolderName/`` (корінь: https://drive.google.com/drive/folders/11S07O-WqCpy6ZhETvp9EUFbeQY0raMAq)"
             "- **Дата збірки (UTC/Runner):** $buildDate"
           )
           if ($env:DO_INCLUDE_RELEASE_INSTALLER -eq "true") {
-            $metaLines += "- **Етап 1 (обов'язковий) — Повні Release-інсталятори (Win32 & x64):** папка ``Release-Installer\`` вже вкладена у папку QA-пакета (або розпакувати архів ``$releaseInstallerName``)"
+            $metaLines += "- **Етап 1 (обов'язковий) — Повні Release-інсталятори (Win32 & x64):** папка ``distributive\`` поруч із Debug-архівами (завантажено як є, без архівування)"
           }
           $metaLines += @(
             "- **Етап 2 (лише якщо тест Release завершився з помилкою ``FAIL``) — Діагностичний Debug-пакет:**"
@@ -270,7 +281,7 @@ jobs:
               "> **Порядок тестування:** спочатку обов'язково тестуються **усі Release-інсталятори** (Етап 1). **Debug-пакет використовується лише у разі ``FAIL``** (Етап 2) для відтворення та діагностики дефекту."
               ""
               "### Етап 1 (обов'язковий). Тестування повної Release-збірки (усі інсталятори)"
-              "1. Відкрийте папку ``Release-Installer\`` безпосередньо у папці QA-пакета (або розпакуйте туди архів ``$releaseInstallerName`` із GitHub Release)."
+              "1. Відкрийте папку ``distributive\`` безпосередньо у папці QA-пакета (``$qaFolderName/distributive/`` на Google Drive — інсталятори лежать як є, без zip/7z)."
               "2. Протестуйте **усі** інсталятори Release (Win32 та x64: бутстрапери/інсталятори продуктів) на чистій ОС Windows 10/11 (і за потреби — оновлення поверх попередньої версії):"
               "   - Переконайтеся, що ``vc_redist`` та всі залежності встановлюються коректно, а при запуску відсутні помилки про відсутні DLL."
               "   - Перевірте версію ПЗ, ярлики, мови інтерфейсу (``UKR``, ``ENG``, ``RUS``), роботу всіх залучених модулів/модальностей (NeuroCom/EEG, ReoCom/RHG, SpiroCom/Spiro, Stress, БД, плагіни, ліцензування, FTDI/симулятор) і всі зміни зі списку **«Нотатки розробника»** та **«Коміти у збірці»** вище."
@@ -285,14 +296,14 @@ jobs:
               "## Частина 2. Промпт для ШІ-агента тестувальника"
               "Скопіюйте цей промпт вашому ШІ-агенту разом із розпакованим каталогом і цим файлом:"
               ""
-              "> *`"Прочитай файл ``QA_TEST_INSTRUCTIONS.md``. Спочатку перевір усі Release-інсталятори з ``Release-Installer\`` (чисте встановлення, оновлення, запуск без помилок DLL, функціональність за списком комітів і файлів вище). Тільки якщо тест Release завершився з ``FAIL``, розпакуй Debug-Runtime і Debug-App (``Win32`` та/або ``x64``) для діагностики дефекту. Поясни мені людською мовою, що змінилося, допоможи протестувати зміни й сформуй ``QA_REPORT_DEV.md`` (для розробника) та ``QA_REPORT_QMS.md`` (для ПКЯ, якщо вердикт PASS).`"*"
+              "> *`"Прочитай файл ``QA_TEST_INSTRUCTIONS.md``. Спочатку перевір усі Release-інсталятори з папки ``distributive\`` (чисте встановлення, оновлення, запуск без помилок DLL, функціональність за списком комітів і файлів вище). Тільки якщо тест Release завершився з ``FAIL``, розпакуй Debug-Runtime і Debug-App (``Win32`` та/або ``x64``) для діагностики дефекту. Поясни мені людською мовою, що змінилося, допоможи протестувати зміни й сформуй ``QA_REPORT_DEV.md`` (для розробника) та ``QA_REPORT_QMS.md`` (для ПКЯ, якщо вердикт PASS).`"*"
             ) -join "`n"
           }
 
           $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
           [System.IO.File]::WriteAllText($qaPath, $qaContent, $utf8NoBom)
 
-          $manifest = "QA Build Information`r`n====================`r`nVersion: $version`r`nBuild Date: $buildDate`r`nBranch: $env:TARGET_BRANCH`r`nCommit: $remetShaFull`r`nRelease Installer: $releaseInstallerName`r`nWin32 Runtime: $runtimeWin32Name`r`nx64 Runtime: $runtimeX64Name`r`nWin32 App: $appWin32Name`r`nx64 App: $appX64Name`r`nConfigurations: Release_Remet + Release_Only* + Installer_Release (Win32, x64), Debug_Remet (Win32, x64)`r`n"
+          $manifest = "QA Build Information`r`n====================`r`nVersion: $version`r`nBuild Date: $buildDate`r`nBranch: $env:TARGET_BRANCH`r`nCommit: $remetShaFull`r`nQA Folder: $qaFolderName`r`nRelease Installers Folder: distributive/ (uncompressed)`r`nWin32 Runtime: $runtimeWin32Name`r`nx64 Runtime: $runtimeX64Name`r`nWin32 App: $appWin32Name`r`nx64 App: $appX64Name`r`nConfigurations: Release_Remet + Release_Only* + Installer_Release (Win32, x64), Debug_Remet (Win32, x64)`r`n"
           $manifestPath = "$debugPkgDir\build-info.txt"
           [System.IO.File]::WriteAllText($manifestPath, $manifest, $utf8NoBom)
 
@@ -487,7 +498,7 @@ jobs:
           "REMET_SHA_FULL=$remetShaFull" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           "REMET_SHA_SHORT=$remetShaShort" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           "SAFE_BRANCH=$safeBranch" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          "RELEASE_INSTALLER_NAME=$releaseInstallerName" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "QA_FOLDER_NAME=$qaFolderName" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           "PKG_DIR=$debugPkgDir" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           Write-Host "Split Debug packages prepared successfully."
 
@@ -524,7 +535,7 @@ jobs:
           MSBuild.exe /m:1 Install.sln /t:Rebuild /p:Configuration=Installer_Release /p:Platform=Win32
           MSBuild.exe /m:1 Install.sln /t:Rebuild /p:Configuration=Installer_Release /p:Platform=x64
 
-      - name: Package Full Release Installers (.7z)
+      - name: Stage Release Installers As-Is (distributive/)
         if: env.DO_INCLUDE_RELEASE_INSTALLER == 'true'
         shell: pwsh
         run: |
@@ -549,39 +560,19 @@ jobs:
             "$hash  $rel" | Out-File -FilePath $sumFile -Append -Encoding utf8
           }
 
-          $relStageRoot = "$env:RUNNER_TEMP\release_installer_stage"
-          $relStageFolder = Join-Path $relStageRoot "Release-Installer"
-          Remove-Item -Recurse -Force $relStageRoot -ErrorAction SilentlyContinue
-          New-Item -ItemType Directory -Path $relStageFolder -Force | Out-Null
-          Copy-Item -Path "$instDir\*" -Destination $relStageFolder -Recurse -Force
+          # Place all Release installers as-is (uncompressed) in distributive/ inside the QA package folder
+          $qaDistDir = Join-Path $env:PKG_DIR "distributive"
+          Remove-Item -Recurse -Force $qaDistDir -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Path $qaDistDir -Force | Out-Null
+          Copy-Item -Path "$instDir\*" -Destination $qaDistDir -Recurse -Force
 
-          # Also place Release-Installer/ directly into the unified QA package folder
-          $qaRelFolder = Join-Path $env:PKG_DIR "Release-Installer"
-          Remove-Item -Recurse -Force $qaRelFolder -ErrorAction SilentlyContinue
-          New-Item -ItemType Directory -Path $qaRelFolder -Force | Out-Null
-          Copy-Item -Path "$instDir\*" -Destination $qaRelFolder -Recurse -Force
-
-          $sevenZip = (Get-Command 7z -ErrorAction SilentlyContinue).Source
-          if (-not $sevenZip -and (Test-Path "$env:ProgramFiles\7-Zip\7z.exe")) { $sevenZip = "$env:ProgramFiles\7-Zip\7z.exe" }
-          if (-not $sevenZip) {
-            Write-Error "7-Zip (7z.exe) was not found."
-            exit 1
-          }
-
-          $relArchivePath = Join-Path $env:PKG_DIR $env:RELEASE_INSTALLER_NAME
-          Write-Host "Compressing Release Installers to $env:RELEASE_INSTALLER_NAME..."
-          Push-Location $relStageRoot
-          try {
-            & $sevenZip a -t7z -m0=lzma2 -mx=5 "$relArchivePath" "Release-Installer" | Out-Null
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          } finally {
-            Pop-Location
-          }
-
-          $relSizeMb = "{0:N2} MiB" -f ((Get-Item $relArchivePath).Length / 1MB)
-          Write-Host "  $($env:RELEASE_INSTALLER_NAME): $relSizeMb"
-          "RELEASE_INSTALLER_PATH=$relArchivePath" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          "RELEASE_INSTALLER_SIZE=$relSizeMb" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          $distFiles = Get-ChildItem -Path $qaDistDir -Recurse -File
+          $totalBytes = ($distFiles | Measure-Object -Property Length -Sum).Sum
+          $distSizeMb = "{0:N2} MiB" -f ($totalBytes / 1MB)
+          Write-Host "Staged $($distFiles.Count) uncompressed installer files ($distSizeMb) in distributive/"
+          "DISTRIBUTIVE_DIR=$qaDistDir" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "DISTRIBUTIVE_SIZE=$distSizeMb" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "DISTRIBUTIVE_COUNT=$($distFiles.Count)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       # -----------------------------------------------------------------------
       # Upload Debug (.7z + QA_TEST_INSTRUCTIONS.md) to GitHub Releases of private XAI-Medica/remet.debug
@@ -610,8 +601,8 @@ jobs:
             "- **Коміт:** ``$env:REMET_SHA_FULL``"
             "- **Діапазон змін (base_ref):** ``$env:BASE_REF``"
           )
-          if ($env:RELEASE_INSTALLER_PATH -and (Test-Path $env:RELEASE_INSTALLER_PATH)) {
-            $notes += "- **Етап 1 (обов'язковий) — Повні Release-інсталятори (Win32 & x64, розпакувати у ``Release-Installer\``):** ``$env:RELEASE_INSTALLER_NAME`` ($env:RELEASE_INSTALLER_SIZE)"
+          if ($env:DISTRIBUTIVE_DIR -and (Test-Path $env:DISTRIBUTIVE_DIR)) {
+            $notes += "- **Етап 1 (обов'язковий) — Повні Release-інсталятори (Win32 & x64, папка ``distributive/`` без архівування):** $env:DISTRIBUTIVE_COUNT файлів ($env:DISTRIBUTIVE_SIZE)"
           }
           $notes += @(
             "- **Етап 2 (лише при ``FAIL`` у Release) — Архіви Debug (розпаковувати поверх бази Debug Runtime):**"
@@ -636,7 +627,9 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           $assets = @($env:APP_WIN32_PATH, $env:APP_X64_PATH, $env:QA_INSTRUCTIONS_PATH)
-          if ($env:RELEASE_INSTALLER_PATH -and (Test-Path $env:RELEASE_INSTALLER_PATH)) { $assets += $env:RELEASE_INSTALLER_PATH }
+          if ($env:DISTRIBUTIVE_DIR -and (Test-Path $env:DISTRIBUTIVE_DIR)) {
+            $assets += @(Get-ChildItem -Path $env:DISTRIBUTIVE_DIR -Recurse -File | Select-Object -ExpandProperty FullName)
+          }
           if ($env:QMS_TEMPLATE_PATH -and (Test-Path $env:QMS_TEMPLATE_PATH)) { $assets += $env:QMS_TEMPLATE_PATH }
           $buildInfo = Join-Path (Split-Path $env:QA_INSTRUCTIONS_PATH -Parent) "build-info.txt"
           if (Test-Path $buildInfo) { $assets += $buildInfo }
@@ -669,7 +662,7 @@ jobs:
           Write-Host "QA release: https://github.com/$repo/releases/tag/$qaTag"
 
       # -----------------------------------------------------------------------
-      # Upload Unified QA Package Folder (Release-Installer/ + Debug + Docs) to Google Drive
+      # Upload Unified QA Package Folder (distributive/ + Debug .7z + Docs) to Google Drive & Share Folder
       # -----------------------------------------------------------------------
       - name: Upload QA Package Folder to Google Drive (rclone)
         if: env.DO_UPLOAD_GDRIVE == 'true'
@@ -695,7 +688,7 @@ jobs:
           Remove-Item -Recurse -Force $gdriveStage -ErrorAction SilentlyContinue
           New-Item -ItemType Directory -Path $gdriveStage -Force | Out-Null
 
-          foreach ($item in @($env:QA_INSTRUCTIONS_PATH, $env:QMS_TEMPLATE_PATH, $env:APP_WIN32_PATH, $env:APP_X64_PATH, $env:RELEASE_INSTALLER_PATH)) {
+          foreach ($item in @($env:QA_INSTRUCTIONS_PATH, $env:QMS_TEMPLATE_PATH, $env:APP_WIN32_PATH, $env:APP_X64_PATH)) {
             if ($item -and (Test-Path $item)) {
               Copy-Item -Path $item -Destination $gdriveStage -Force
             }
@@ -703,26 +696,143 @@ jobs:
           $buildInfo = Join-Path $env:PKG_DIR "build-info.txt"
           if (Test-Path $buildInfo) { Copy-Item -Path $buildInfo -Destination $gdriveStage -Force }
 
-          $qaRelFolder = Join-Path $env:PKG_DIR "Release-Installer"
-          if (Test-Path $qaRelFolder) {
-            Copy-Item -Path $qaRelFolder -Destination (Join-Path $gdriveStage "Release-Installer") -Recurse -Force
+          if ($env:DISTRIBUTIVE_DIR -and (Test-Path $env:DISTRIBUTIVE_DIR)) {
+            Copy-Item -Path $env:DISTRIBUTIVE_DIR -Destination (Join-Path $gdriveStage "distributive") -Recurse -Force
           }
 
-          $tagName = if ($env:RELEASE_TAG) { $env:RELEASE_TAG } else { "latest" }
-          $qaGDriveRoot = "gdrive:Remet/Business XAI-MEDICA/QA"
-          $destPath = "$qaGDriveRoot/$tagName/QA-$env:SAFE_BRANCH"
+          $env:RCLONE_DRIVE_ROOT_FOLDER_ID = $env:QA_GDRIVE_ROOT_ID
+          $destPath = "gdrive:$env:QA_FOLDER_NAME"
+          $runtimeDestPath = "gdrive:Debug-Runtime"
+
+          Write-Host "Target Google Drive root folder ID: $env:QA_GDRIVE_ROOT_ID"
           Write-Host "Uploading unified QA package folder to $destPath ..."
           & $rcloneExe copy "$gdriveStage" "$destPath" --progress --checksum
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-          if ($env:DO_UPLOAD_RUNTIME -eq "true") {
-            $rtDest = "$qaGDriveRoot/Debug-Runtime"
-            Write-Host "Uploading Debug Runtime archives to $rtDest ..."
-            if (Test-Path $env:RUNTIME_WIN32_PATH) { & $rcloneExe copy "$env:RUNTIME_WIN32_PATH" "$rtDest" --progress --checksum }
-            if (Test-Path $env:RUNTIME_X64_PATH) { & $rcloneExe copy "$env:RUNTIME_X64_PATH" "$rtDest" --progress --checksum }
+          $existingRuntimeFiles = @()
+          try {
+            $existingRuntimeFiles = @(& $rcloneExe lsf --quiet "$runtimeDestPath" 2>$null | ForEach-Object { $_.Trim() })
+          } catch {}
+          $needWin32Rt = ($env:DO_UPLOAD_RUNTIME -eq "true") -or ($existingRuntimeFiles -notcontains $env:RUNTIME_WIN32_NAME)
+          $needX64Rt   = ($env:DO_UPLOAD_RUNTIME -eq "true") -or ($existingRuntimeFiles -notcontains $env:RUNTIME_X64_NAME)
+
+          if ($needWin32Rt) {
+            Write-Host "Uploading $env:RUNTIME_WIN32_NAME to $runtimeDestPath..."
+            & $rcloneExe copy "$env:RUNTIME_WIN32_PATH" "$runtimeDestPath" --progress --checksum
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          if ($needX64Rt) {
+            Write-Host "Uploading $env:RUNTIME_X64_NAME to $runtimeDestPath..."
+            & $rcloneExe copy "$env:RUNTIME_X64_PATH" "$runtimeDestPath" --progress --checksum
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
 
+          function Get-GDriveFolderId {
+            param([string]$RcloneBin, [string]$RemotePath)
+            $raw = (& $RcloneBin lsjson --stat --quiet "$RemotePath" 2>$null) -join "`n"
+            if (-not [string]::IsNullOrWhiteSpace($raw)) {
+              try {
+                $obj = $raw | ConvertFrom-Json
+                if ($obj.ID) { return $obj.ID }
+              } catch {}
+            }
+            $slashIdx = $RemotePath.LastIndexOf('/')
+            $colonIdx = $RemotePath.IndexOf(':')
+            if ($slashIdx -gt 0) {
+              $parent = $RemotePath.Substring(0, $slashIdx)
+              $leaf = $RemotePath.Substring($slashIdx + 1)
+            } elseif ($colonIdx -ge 0) {
+              $parent = $RemotePath.Substring(0, $colonIdx + 1)
+              $leaf = $RemotePath.Substring($colonIdx + 1)
+            } else {
+              return ""
+            }
+            if ($leaf) {
+              $listRaw = (& $RcloneBin lsjson --dirs-only --quiet "$parent" 2>$null) -join "`n"
+              if (-not [string]::IsNullOrWhiteSpace($listRaw)) {
+                try {
+                  $items = @($listRaw | ConvertFrom-Json)
+                  $match = $items | Where-Object { $_.Name -eq $leaf } | Select-Object -First 1
+                  if ($match -and $match.ID) { return $match.ID }
+                } catch {}
+              }
+            }
+            return ""
+          }
+
+          function Share-GDriveFolder {
+            param([string]$FolderId, [string]$Label, [string[]]$Emails, [hashtable]$Headers)
+            $resList = @()
+            if (-not $FolderId) { return $resList }
+            $existingPerms = @{}
+            try {
+              $permResp = Invoke-RestMethod -Method Get -Uri "https://www.googleapis.com/drive/v3/files/$FolderId/permissions?supportsAllDrives=true&fields=permissions(id,emailAddress,role)" -Headers $Headers
+              foreach ($p in $permResp.permissions) {
+                if ($p.emailAddress) { $existingPerms[$p.emailAddress.ToLowerInvariant()] = $p }
+              }
+            } catch {}
+            foreach ($email in $Emails) {
+              $cur = $existingPerms[$email.ToLowerInvariant()]
+              if ($cur -and ($cur.role -in @("owner", "organizer", "fileOrganizer", "writer"))) {
+                $resList += "$email ($($cur.role))"
+                continue
+              }
+              try {
+                if ($cur -and $cur.id) {
+                  Invoke-RestMethod -Method Patch -Uri "https://www.googleapis.com/drive/v3/files/$FolderId/permissions/$($cur.id)?supportsAllDrives=true" -Headers $Headers -Body (@{ role = "writer" } | ConvertTo-Json) -ContentType "application/json" | Out-Null
+                } else {
+                  Invoke-RestMethod -Method Post -Uri "https://www.googleapis.com/drive/v3/files/$FolderId/permissions?supportsAllDrives=true&sendNotificationEmail=false" -Headers $Headers -Body (@{ type = "user"; role = "writer"; emailAddress = $email } | ConvertTo-Json) -ContentType "application/json" | Out-Null
+                }
+                $resList += "$email (writer)"
+              } catch {
+                Write-Warning "Failed to grant writer access on $Label to ${email}: $_"
+              }
+            }
+            return $resList
+          }
+
+          $folderUrl = ""
+          $runtimeFolderUrl = ""
+          $sharedList = @()
+          try {
+            $shareFile = ".github/QA_DRIVE_SHARE_EMAILS"
+            $shareEmails = @()
+            if (Test-Path $shareFile) {
+              $shareEmails = @(Get-Content $shareFile -Encoding utf8 |
+                ForEach-Object { ($_ -split '#', 2)[0].Trim() } |
+                Where-Object { $_ -match '^[^@\s]+@[^@\s]+\.[^@\s]+$' } |
+                Select-Object -Unique)
+            }
+            $qaFolderId = Get-GDriveFolderId -RcloneBin $rcloneExe -RemotePath $destPath
+            $rtFolderId = Get-GDriveFolderId -RcloneBin $rcloneExe -RemotePath $runtimeDestPath
+            if ($qaFolderId) { $folderUrl = "https://drive.google.com/drive/folders/$qaFolderId" }
+            if ($rtFolderId) { $runtimeFolderUrl = "https://drive.google.com/drive/folders/$rtFolderId" }
+
+            $confText = Get-Content "$rcloneConfigDir\rclone.conf" -Raw
+            if ($shareEmails.Count -gt 0 -and ($confText -match '(?ms)^\[gdrive\].*?^token\s*=\s*(\{[^\r\n]+\})')) {
+              $accessToken = ($matches[1] | ConvertFrom-Json).access_token
+              if ($accessToken) {
+                Write-Host "::add-mask::$accessToken"
+                $gdriveHeaders = @{ Authorization = "Bearer $accessToken"; Accept = "application/json" }
+                if ($qaFolderId) {
+                  $sharedList = Share-GDriveFolder -FolderId $qaFolderId -Label "QA" -Emails $shareEmails -Headers $gdriveHeaders
+                }
+                if ($rtFolderId) {
+                  $rtShared = Share-GDriveFolder -FolderId $rtFolderId -Label "Debug-Runtime" -Emails $shareEmails -Headers $gdriveHeaders
+                  if ($sharedList.Count -eq 0) { $sharedList = $rtShared }
+                }
+              }
+            }
+          } catch {
+            Write-Warning "Could not resolve Google Drive folder ID or share folder: $_"
+          }
+
+          Remove-Item Env:RCLONE_DRIVE_ROOT_FOLDER_ID -ErrorAction SilentlyContinue
           Remove-Item "$rcloneConfigDir\rclone.conf" -Force -ErrorAction SilentlyContinue
           "QA_GDRIVE_DEST=$destPath" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "GDRIVE_FOLDER_URL=$folderUrl" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "GDRIVE_RUNTIME_FOLDER_URL=$runtimeFolderUrl" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "GDRIVE_SHARED_EMAILS=$($sharedList -join ', ')" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       # -----------------------------------------------------------------------
       # Record release link in Private Remet Commit Comment
@@ -742,22 +852,24 @@ jobs:
             "- **Гілка:** ``$env:TARGET_BRANCH``"
             "- **Версія ПЗ:** ``$env:APP_VERSION``"
           )
-          if ($env:RELEASE_INSTALLER_PATH -and (Test-Path $env:RELEASE_INSTALLER_PATH)) {
-            $noteLines += "- **Етап 1 (обов'язковий) — Повні Release-інсталятори:** ``$env:RELEASE_INSTALLER_NAME`` ($env:RELEASE_INSTALLER_SIZE)"
+          if ($env:DISTRIBUTIVE_DIR -and (Test-Path $env:DISTRIBUTIVE_DIR)) {
+            $noteLines += "- **Етап 1 (обов'язковий) — Повні Release-інсталятори (папка ``distributive/`` без архівування):** $env:DISTRIBUTIVE_COUNT файлів ($env:DISTRIBUTIVE_SIZE)"
           }
+          $pkgLink = if ($env:GDRIVE_FOLDER_URL) { $env:GDRIVE_FOLDER_URL } else { $env:QA_RELEASE_URL }
           $noteLines += @(
             "- **Етап 2 (лише при ``FAIL`` у Release) — Легкі архіви Debug (без пароля):**"
             "  - Win32: ``$env:APP_WIN32_NAME`` ($env:APP_WIN32_SIZE)"
             "  - x64: ``$env:APP_X64_NAME`` ($env:APP_X64_SIZE)"
             "- **Статична база Debug Runtime (розпакувати 1 раз):** ``$env:RUNTIME_WIN32_NAME`` ($env:RUNTIME_WIN32_SIZE), ``$env:RUNTIME_X64_NAME`` ($env:RUNTIME_X64_SIZE)"
-            "- **QA release (збірка, інструкція):** $env:QA_RELEASE_URL"
+            "- **Папка QA на Google Drive (``$env:QA_FOLDER_NAME/``):** $pkgLink"
+            "- **QA release (GitHub):** $env:QA_RELEASE_URL"
             "- **Debug-Runtime release:** $env:QA_RUNTIME_URL"
             "- **CI Run:** https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}"
             ""
             "### Готова форма для @xai_jv_7k2_bot (/software -> REMET)"
             '```text'
             "Версія: $env:APP_VERSION"
-            "Папка з пакетом (посилання): $env:QA_RELEASE_URL  (скопіювати файли на Google Drive вручну)"
+            "Папка з пакетом (посилання на Google Drive): $pkgLink"
             "Що змінено / що перевірити: $env:JARVIS_SUMMARY"
             "Тест з приладом (так/ні): $env:JARVIS_NEEDS_DEVICE"
             "Підстава (Issue, рекламація, вимога): $env:JARVIS_BASIS"
