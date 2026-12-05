@@ -177,16 +177,6 @@ jobs:
 
           $remetShaFull = (git rev-parse HEAD).Trim()
           $remetShaShort = (git rev-parse --short HEAD).Trim()
-          $startShaShort = ""
-          if ($resolvedBase) {
-            $startShaShort = (git rev-parse --short $resolvedBase 2>$null | Select-Object -First 1)
-            if ($startShaShort) { $startShaShort = $startShaShort.Trim() }
-          }
-          if (-not $startShaShort) {
-            $startShaShort = (git rev-parse --short "HEAD~1" 2>$null | Select-Object -First 1)
-            if ($startShaShort) { $startShaShort = $startShaShort.Trim() }
-          }
-          $qaFolderName = if ($startShaShort) { "${tagName}_${startShaShort}-${remetShaShort}" } else { "${tagName}_${remetShaShort}" }
           $buildDate = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
           $safeBranch = $env:TARGET_BRANCH -replace '[^a-zA-Z0-9._-]', '-'
 
@@ -211,6 +201,17 @@ jobs:
               }
             }
           }
+
+          $startShaShort = ""
+          if ($resolvedBase) {
+            $startShaShort = (git rev-parse --short $resolvedBase 2>$null | Select-Object -First 1)
+            if ($startShaShort) { $startShaShort = $startShaShort.Trim() }
+          }
+          if (-not $startShaShort) {
+            $startShaShort = (git rev-parse --short "HEAD~1" 2>$null | Select-Object -First 1)
+            if ($startShaShort) { $startShaShort = $startShaShort.Trim() }
+          }
+          $qaFolderName = if ($startShaShort) { "${tagName}/QA-${safeBranch}-${startShaShort}-${remetShaShort}" } else { "${tagName}/QA-${safeBranch}-${remetShaShort}" }
 
           $commitLog = ""
           $diffFiles = ""
