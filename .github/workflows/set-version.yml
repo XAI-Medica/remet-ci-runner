@@ -1,0 +1,383 @@
+# Copy this file to the PUBLIC runner repository:
+#   XAI-Medica/remet-ci-runner -> .github/workflows/set-version.yml
+#
+# Required secret in XAI-Medica/remet-ci-runner:
+#   PRIVATE_REPO_TOKEN
+#     - Contents: Read & Write on XAI-Medica/Remet
+
+name: Set Explicit Version (x.x.x.x)
+
+on:
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: 'Branch in XAI-Medica/Remet to update'
+        required: true
+        type: string
+        default: 'master'
+      version:
+        description: 'Explicit version X.Y.Z.W (e.g. 5.24.228.0). Limits: X,Y in 0..255; Z,W in 0..65535'
+        required: false
+        type: string
+        default: ''
+      dry_run:
+        description: 'Check & preview changes without committing, tagging, or pushing'
+        required: false
+        type: boolean
+        default: false
+      tag_previous:
+        description: 'Tag current commit as v<prev> before updating version'
+        required: false
+        type: boolean
+        default: true
+      help:
+        description: 'Show usage help and version rules without modifying anything'
+        required: false
+        type: boolean
+        default: false
+
+jobs:
+  set-version:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Help & Input Validation
+        shell: pwsh
+        env:
+          INPUT_HELP: ${{ inputs.help }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_BRANCH: ${{ inputs.branch }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          INPUT_TAG_PREV: ${{ inputs.tag_previous }}
+        run: |
+          $helpText = @"
+          ### Set Explicit Version (`x.x.x.x`) — Help
+
+          Sets all 4 components (`X.Y.Z.W`) of the Remet program version across C++ headers and WiX installer includes.
+
+          #### Inputs
+          | Input | Required | Default | Description |
+          |---|---|---|---|
+          | `branch` | Yes | `master` | Target branch in `XAI-Medica/Remet` |
+          | `version` | Yes (unless `help=true`) | `""` | Explicit version `X.Y.Z.W` (non-negative integers) |
+          | `dry_run` | No | `false` | Validate and preview diff without tagging, committing, or pushing |
+          | `tag_previous` | No | `true` | Create annotated tag `v<prev>` on the pre-update commit |
+          | `help` | No | `false` | Print this help message and exit |
+
+          #### Version Constraints (Windows PE & WiX MSI)
+          - Format: `^\d+\.\d+\.\d+\.\d+$` (e.g. `5.24.228.0`)
+          - `X` (Major): `0..255`
+          - `Y` (Minor): `0..255`
+          - `Z` (Build): `0..65535` (existing zero-padding in `Version3dig.h`, e.g. `0227`, is preserved)
+          - `W` (Revision): `0..65535`
+
+          #### Target Files Updated (8 files)
+          - `REMET/Version.h` & `REMET SDK/Version.h` (`X,Y`)
+          - `REMET/Version3dig.h` & `REMET SDK/Version3dig.h` (`Z`)
+          - `REMET/Version4dig.h` & `REMET SDK/Version4dig.h` (`W`)
+          - `Remet Install/Version_Include_var.wxi` & `Remet Install/Bootstrapper/Version_Include_var.wxi` (`X.Y.Z.W`)
+          "@
+
+          if ($env:INPUT_HELP -eq 'true') {
+            Write-Host $helpText
+            $helpText | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+            exit 0
+          }
+
+          $ver = $env:INPUT_VERSION.Trim()
+          if ([string]::IsNullOrWhiteSpace($ver)) {
+            $errMsg = "❌ 'version' input is required when 'help' is false. Example: 5.24.228.0"
+            Write-Error $errMsg
+            "$errMsg`n`n$helpText" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+            exit 1
+          }
+
+          if ($ver -notmatch '^(\d+)\.(\d+)\.(\d+)\.(\d+)$') {
+            $errMsg = "❌ Invalid version format '$ver'. Expected X.Y.Z.W (4 non-negative integers, e.g. 5.24.228.0)."
+            Write-Error $errMsg
+            "$errMsg`n`n$helpText" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+            exit 1
+          }
+
+          $v1 = [int]$matches[1]
+          $v2 = [int]$matches[2]
+          $v3 = [int]$matches[3]
+          $v4 = [int]$matches[4]
+
+          $errors = @()
+          if ($v1 -lt 0 -or $v1 -gt 255)   { $errors += "Major (X=$v1) must be in 0..255." }
+          if ($v2 -lt 0 -or $v2 -gt 255)   { $errors += "Minor (Y=$v2) must be in 0..255." }
+          if ($v3 -lt 0 -or $v3 -gt 65535) { $errors += "Build (Z=$v3) must be in 0..65535." }
+          if ($v4 -lt 0 -or $v4 -gt 65535) { $errors += "Revision (W=$v4) must be in 0..65535." }
+
+          if ($errors.Count -gt 0) {
+            $joined = $errors -join " "
+            Write-Error "❌ Version range check failed for '$ver': $joined"
+            "### ❌ Version Range Check Failed`n`n$joined`n`n$helpText" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+            exit 1
+          }
+
+          $normalized = "$v1.$v2.$v3.$v4"
+          Write-Host "✅ Validated target version: $normalized (branch: $env:INPUT_BRANCH, dry_run: $env:INPUT_DRY_RUN)"
+          "V1=$v1" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "V2=$v2" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "V3=$v3" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "V4=$v4" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "TARGET_VERSION=$normalized" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Validate Secrets
+        if: inputs.help != true
+        shell: pwsh
+        env:
+          PRIVATE_TOKEN: ${{ secrets.PRIVATE_REPO_TOKEN }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:PRIVATE_TOKEN)) {
+            Write-Error "ERROR: PRIVATE_REPO_TOKEN is not set!"
+            exit 1
+          }
+
+      - name: Checkout XAI-Medica/Remet
+        if: inputs.help != true
+        uses: actions/checkout@v5
+        with:
+          repository: XAI-Medica/Remet
+          ref: ${{ inputs.branch }}
+          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          fetch-depth: 0
+
+      - name: Pre-update Check (Audit Current Version)
+        if: inputs.help != true
+        shell: pwsh
+        run: |
+          $requiredFiles = @(
+            'REMET/Version.h',
+            'REMET SDK/Version.h',
+            'REMET/Version3dig.h',
+            'REMET SDK/Version3dig.h',
+            'REMET/Version4dig.h',
+            'REMET SDK/Version4dig.h',
+            'Remet Install/Version_Include_var.wxi',
+            'Remet Install/Bootstrapper/Version_Include_var.wxi'
+          )
+
+          foreach ($f in $requiredFiles) {
+            if (-not (Test-Path -LiteralPath $f)) {
+              Write-Error "❌ Required version file missing: $f"
+              exit 1
+            }
+          }
+
+          $wxiMain = Get-Content -LiteralPath 'Remet Install/Version_Include_var.wxi' -Raw
+          if ($wxiMain -notmatch '<\?define\s+version=(\d+\.\d+\.\d+\.\d+)') {
+            Write-Error "❌ Cannot parse current version from Remet Install/Version_Include_var.wxi"
+            exit 1
+          }
+          $prev = $matches[1]
+          Write-Host "Current version (Version_Include_var.wxi): $prev"
+          "PREV_VERSION=$prev" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Tag Previous Version on Current Commit
+        if: inputs.help != true && inputs.dry_run != true && inputs.tag_previous == true
+        shell: pwsh
+        run: |
+          $prev = $env:PREV_VERSION
+          if ($prev -eq $env:TARGET_VERSION) {
+            Write-Host "Previous version equals target version ($prev) — skipping tag."
+            exit 0
+          }
+          $tag = "v$prev"
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git fetch --tags --quiet
+          if (git tag -l $tag) {
+            Write-Warning "Tag $tag already exists — skipping."
+          } else {
+            git tag -a $tag -m "Version $prev (last commit before setting $env:TARGET_VERSION)"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            git push origin $tag
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            Write-Host "Tagged current commit as $tag"
+          }
+
+      - name: Set Explicit Version Across All Files
+        if: inputs.help != true
+        shell: pwsh
+        run: |
+          $utf8NoBom = New-Object System.Text.UTF8Encoding $false
+          $v1 = $env:V1
+          $v2 = $env:V2
+          $v3 = [int]$env:V3
+          $v4 = [int]$env:V4
+          $target = $env:TARGET_VERSION
+
+          function Write-Utf8NoBom {
+            param([string]$Path, [string]$Content)
+            [System.IO.File]::WriteAllText((Resolve-Path -LiteralPath $Path).Path, $Content, $utf8NoBom)
+          }
+
+          function Format-PreservingPadding {
+            param([string]$ExistingStr, [int]$NewInt)
+            if ($ExistingStr.StartsWith("0") -and $ExistingStr.Length -gt 1) {
+              return $NewInt.ToString("D" + $ExistingStr.Length)
+            }
+            return $NewInt.ToString()
+          }
+
+          # 1. Update REMET/Version.h and REMET SDK/Version.h (digits 1 & 2)
+          foreach ($hPath in @('REMET/Version.h', 'REMET SDK/Version.h')) {
+            $content = Get-Content -LiteralPath $hPath -Raw
+            $newContent = $content `
+              -replace '(#define\s+FN_VERSION_DIG\(dig3,\s*dig4\)\s+)\d+,\d+(,dig3,dig4)', "`${1}$v1,$v2`$2" `
+              -replace '(#define\s+_FN_VERSION_STR\(dig3,\s*dig4\)\s+")\d+\.\d+\.("\s+#dig3\s+"\."\s+#dig4)', "`${1}$v1.$v2.`$2"
+            if ($content -ne $newContent) {
+              Write-Utf8NoBom -Path $hPath -Content $newContent
+              Write-Host "Updated $hPath"
+            }
+          }
+
+          # 2. Update Version3dig.h (digit 3, preserving existing zero-padding)
+          foreach ($d3Path in @('REMET/Version3dig.h', 'REMET SDK/Version3dig.h')) {
+            $content = Get-Content -LiteralPath $d3Path -Raw
+            $newContent = [regex]::Replace($content, '(#define\s+VAR_VERSION_3DIGIT\s+)(\d+)', {
+              param($m)
+              $formatted = Format-PreservingPadding -ExistingStr $m.Groups[2].Value -NewInt $v3
+              "$($m.Groups[1].Value)$formatted"
+            })
+            if ($content -ne $newContent) {
+              Write-Utf8NoBom -Path $d3Path -Content $newContent
+              Write-Host "Updated $d3Path"
+            }
+          }
+
+          # 3. Update Version4dig.h (digit 4, preserving existing zero-padding)
+          foreach ($d4Path in @('REMET/Version4dig.h', 'REMET SDK/Version4dig.h')) {
+            $content = Get-Content -LiteralPath $d4Path -Raw
+            $newContent = [regex]::Replace($content, '(#define\s+VAR_VERSION_4DIGIT\s+)(\d+)', {
+              param($m)
+              $formatted = Format-PreservingPadding -ExistingStr $m.Groups[2].Value -NewInt $v4
+              "$($m.Groups[1].Value)$formatted"
+            })
+            if ($content -ne $newContent) {
+              Write-Utf8NoBom -Path $d4Path -Content $newContent
+              Write-Host "Updated $d4Path"
+            }
+          }
+
+          # 4. Update Version_Include_var.wxi (full X.Y.Z.W)
+          foreach ($wxiPath in @('Remet Install/Version_Include_var.wxi', 'Remet Install/Bootstrapper/Version_Include_var.wxi')) {
+            $content = Get-Content -LiteralPath $wxiPath -Raw
+            $newContent = $content -replace '(<\?define\s+version(?:_old)?=)\d+\.\d+\.\d+\.\d+', "`${1}$target"
+            if ($content -ne $newContent) {
+              Write-Utf8NoBom -Path $wxiPath -Content $newContent
+              Write-Host "Updated $wxiPath"
+            }
+          }
+
+      - name: Post-update Verification Check
+        if: inputs.help != true
+        shell: pwsh
+        run: |
+          $v1 = $env:V1
+          $v2 = $env:V2
+          $v3 = [int]$env:V3
+          $v4 = [int]$env:V4
+          $target = $env:TARGET_VERSION
+          $failed = $false
+          $results = @()
+
+          foreach ($hPath in @('REMET/Version.h', 'REMET SDK/Version.h')) {
+            $c = Get-Content -LiteralPath $hPath -Raw
+            $okDig = $c -match "#define\s+FN_VERSION_DIG\(dig3,\s*dig4\)\s+$v1,$v2,dig3,dig4"
+            $okStr = $c -match "#define\s+_FN_VERSION_STR\(dig3,\s*dig4\)\s+`"$v1\.$v2\.`"\s+#dig3\s+`"\.`"\s+#dig4"
+            if (-not ($okDig -and $okStr)) {
+              Write-Error "❌ Verification failed for $hPath"
+              $failed = $true
+              $results += "| ``$hPath`` | ❌ Mismatch |"
+            } else {
+              $results += "| ``$hPath`` | ✅ ``$v1.$v2.*.*`` |"
+            }
+          }
+
+          foreach ($d3Path in @('REMET/Version3dig.h', 'REMET SDK/Version3dig.h')) {
+            $c = Get-Content -LiteralPath $d3Path -Raw
+            if ($c -match '#define\s+VAR_VERSION_3DIGIT\s+(\d+)' -and ([int]$matches[1] -eq $v3)) {
+              $results += "| ``$d3Path`` | ✅ ``$($matches[1])`` |"
+            } else {
+              Write-Error "❌ Verification failed for $d3Path"
+              $failed = $true
+              $results += "| ``$d3Path`` | ❌ Mismatch |"
+            }
+          }
+
+          foreach ($d4Path in @('REMET/Version4dig.h', 'REMET SDK/Version4dig.h')) {
+            $c = Get-Content -LiteralPath $d4Path -Raw
+            if ($c -match '#define\s+VAR_VERSION_4DIGIT\s+(\d+)' -and ([int]$matches[1] -eq $v4)) {
+              $results += "| ``$d4Path`` | ✅ ``$($matches[1])`` |"
+            } else {
+              Write-Error "❌ Verification failed for $d4Path"
+              $failed = $true
+              $results += "| ``$d4Path`` | ❌ Mismatch |"
+            }
+          }
+
+          foreach ($wxiPath in @('Remet Install/Version_Include_var.wxi', 'Remet Install/Bootstrapper/Version_Include_var.wxi')) {
+            $c = Get-Content -LiteralPath $wxiPath -Raw
+            $okVer = $c -match "<\?define\s+version=$([regex]::Escape($target))\s+\?>"
+            $okOld = $c -match "<\?define\s+version_old=$([regex]::Escape($target))\s+\?>"
+            if (-not ($okVer -and $okOld)) {
+              Write-Error "❌ Verification failed for $wxiPath"
+              $failed = $true
+              $results += "| ``$wxiPath`` | ❌ Mismatch |"
+            } else {
+              $results += "| ``$wxiPath`` | ✅ ``$target`` |"
+            }
+          }
+
+          Write-Host "=== git diff ==="
+          git diff --stat
+          git diff
+
+          $modeLabel = if ('${{ inputs.dry_run }}' -eq 'true') { 'DRY RUN (no commit/push)' } else { 'APPLIED' }
+          $summary = @"
+          ### Version Update Check ($modeLabel)
+          - **Branch**: ``${{ inputs.branch }}``
+          - **Previous**: ``$env:PREV_VERSION``
+          - **Target**: ``$target``
+
+          | File | Status |
+          |---|---|
+          $($results -join "`n")
+          "@
+          $summary | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+
+          if ($failed) {
+            exit 1
+          }
+
+      - name: Commit and Push Changes
+        if: inputs.help != true && inputs.dry_run != true
+        shell: pwsh
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+          $files = @(
+            'REMET/Version.h',
+            'REMET SDK/Version.h',
+            'REMET/Version3dig.h',
+            'REMET SDK/Version3dig.h',
+            'REMET/Version4dig.h',
+            'REMET SDK/Version4dig.h',
+            'Remet Install/Version_Include_var.wxi',
+            'Remet Install/Bootstrapper/Version_Include_var.wxi'
+          )
+          git add -- @files
+          git diff --cached --quiet
+          if ($LASTEXITCODE -eq 0) {
+            Write-Host "No changes to commit (version is already $env:TARGET_VERSION)."
+            exit 0
+          }
+
+          git commit -m "Set version to $env:TARGET_VERSION (was $env:PREV_VERSION)"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git push origin "HEAD:${{ inputs.branch }}"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
