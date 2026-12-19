@@ -201,6 +201,75 @@ jobs:
         run: |
           python scripts/run_unit_tests.py --arch both --require-all-arch --no-hardware --timeout 300
 
+      - name: Upload Debug Builds to Google Drive (Pre-Merge Folder)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not "${{ secrets.RCLONE_REMOTE_CONFIG_B64 }}") {
+            Write-Error "CRITICAL: RCLONE_REMOTE_CONFIG_B64 is not set - cannot upload pre-merge debug builds to Google Drive"
+            exit 1
+          }
+
+          $versionFile = "Remet Install\Version_Include_var.wxi"
+          $versionContent = if (Test-Path $versionFile) { Get-Content $versionFile -Raw } else { "" }
+          if ($versionContent -match '<\?define\s+version=[''"]?([^''"\s]+)[''"]?\s*\?>') {
+            $tagName = "v$($matches[1])"
+          } else {
+            $tagName = "latest"
+          }
+          $safeBranch = $env:TARGET_BRANCH -replace '[^a-zA-Z0-9._-]', '-'
+          $shaShort = (git rev-parse --short=7 HEAD).Trim()
+          $folderName = "${tagName}_premerge_${safeBranch}_${shaShort}"
+
+          $pkgDir = "$env:RUNNER_TEMP\premerge_debug"
+          Remove-Item -Recurse -Force $pkgDir -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Path $pkgDir -Force | Out-Null
+
+          $sevenZip = (Get-Command 7z -ErrorAction SilentlyContinue).Source
+          if (-not $sevenZip -and (Test-Path "$env:ProgramFiles\7-Zip\7z.exe")) { $sevenZip = "$env:ProgramFiles\7-Zip\7z.exe" }
+          if (-not $sevenZip) {
+            Write-Error "7z.exe not found on runner"
+            exit 1
+          }
+
+          foreach ($arch in @("Win32", "x64")) {
+            $srcDir = "OutPut\REMET\$arch\Debug"
+            if (Test-Path $srcDir) {
+              $arcPath = "$pkgDir\Remet-Debug-$arch-$folderName.7z"
+              Push-Location $srcDir
+              try {
+                & $sevenZip a -t7z -m0=lzma2 -mx=5 "$arcPath" * "-xr!*.pdb" "-xr!*.ilk" "-xr!remet_ci.lic" | Out-Null
+                if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+              } finally {
+                Pop-Location
+              }
+            }
+          }
+
+          $reportHtml = "OutPut\test_reports\unit_test_report.html"
+          if (Test-Path $reportHtml) {
+            Copy-Item $reportHtml -Destination "$pkgDir\unit_test_report.html" -Force
+          }
+
+          Write-Host "Setting up rclone..."
+          Invoke-WebRequest -Uri "https://downloads.rclone.org/rclone-current-windows-amd64.zip" -OutFile "rclone.zip"
+          Expand-Archive -Path rclone.zip -DestinationPath "$env:RUNNER_TEMP\rclone" -Force
+          Remove-Item -Force rclone.zip -ErrorAction SilentlyContinue
+          $rcloneExe = (Get-ChildItem -Path "$env:RUNNER_TEMP\rclone" -Filter "rclone.exe" -Recurse | Select-Object -First 1).FullName
+
+          $rcloneConfigDir = "$env:USERPROFILE\.config\rclone"
+          New-Item -ItemType Directory -Path $rcloneConfigDir -Force | Out-Null
+          $bytes = [Convert]::FromBase64String("${{ secrets.RCLONE_REMOTE_CONFIG_B64 }}")
+          [IO.File]::WriteAllBytes("$rcloneConfigDir\rclone.conf", $bytes)
+
+          $destPath = "gdrive:Remet/Business XAI-MEDICA/Distributive/$folderName/debug"
+          Write-Host "Uploading pre-merge Debug builds to $destPath"
+          & $rcloneExe copy "$pkgDir" "$destPath" --progress --checksum
+          $rc = $LASTEXITCODE
+          Remove-Item "$rcloneConfigDir\rclone.conf" -Force -ErrorAction SilentlyContinue
+          Remove-Item -Recurse -Force $pkgDir -ErrorAction SilentlyContinue
+          if ($rc -ne 0) { exit $rc }
+
       # Encrypt debug artifacts if key is provided (keeps code 100% secret)
       - name: Encrypt Artifacts
         shell: pwsh
@@ -259,7 +328,7 @@ jobs:
         run: Remove-Item -Recurse -Force OutPut, tmpProj, * -ErrorAction SilentlyContinue || $true
 
   build-release-installer:
-    name: Release & Installer Build+Upload (Win32 & x64)
+    name: Release & Installer Build+GDrive Check (Win32 & x64)
     needs: build-debug
     if: always() && (needs.build-debug.result == 'success')
     runs-on: windows-2022
@@ -268,7 +337,6 @@ jobs:
       INPUT_SHA: ${{ inputs.commit_sha || github.event.client_payload.commit_sha || '' }}
       STATUS_CONTEXT: "Public Runner / Release & Installer"
       PRIVATE_REPO: "XAI-Medica/Remet"
-      RELEASES_REPO: "XAI-Medica/remet.releases"
       OutPut: ${{ github.workspace }}\OutPut
       tmpProj: ${{ github.workspace }}\tmpProj
     steps:
@@ -351,47 +419,40 @@ jobs:
             Write-Host "Generated $sumFile"
           }
 
-      - name: Upload Installer to External Release
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ secrets.RELEASES_REPO_TOKEN }}
-        run: |
-          if (-not $env:GH_TOKEN) {
-            Write-Error "CRITICAL: RELEASES_REPO_TOKEN secret missing - cannot upload installer"
-            exit 1
-          }
-          $versionFile = "Remet Install\Version_Include_var.wxi"
-          if (-not (Test-Path $versionFile)) {
-            Write-Error "Version file not found: $versionFile"
-            exit 1
-          }
-          $versionContent = Get-Content $versionFile -Raw
-          if ($versionContent -match '<\?define\s+version=["'']?([^"''\s]+)["'']?\s*\?>') {
-            $version = $matches[1]
-            $tagName = "v$version"
-            Write-Host "Detected version: $version (Tag: $tagName)"
-          } else {
-            Write-Error "Could not extract version from $versionFile"
-            exit 1
-          }
-
-          gh release create $tagName --repo $env:RELEASES_REPO --title "$tagName" --notes "Automated release for version $version" --prerelease --latest=false || Write-Host "Release already exists"
-          $files = Get-ChildItem "OutPut/remet/Inst/release" -Recurse -File | Select-Object -ExpandProperty FullName
-          gh release upload $tagName $files --repo $env:RELEASES_REPO --clobber
-          Write-Host "Successfully uploaded installer to $env:RELEASES_REPO"
-
-      - name: Upload Installer to Google Drive
+      - name: Verify Installer & Checksums Artifacts
         shell: pwsh
         run: |
+          $instDir = "OutPut/remet/Inst/release"
+          if (-not (Test-Path $instDir)) {
+            Write-Error "Installer output directory not found: $instDir"
+            exit 1
+          }
+          $installers = Get-ChildItem $instDir -Recurse -File | Where-Object { $_.Extension -in @('.exe', '.msi') }
+          if (-not $installers -or $installers.Count -eq 0) {
+            Write-Error "No .exe or .msi installer files produced under $instDir"
+            exit 1
+          }
+          $sumFile = Join-Path $instDir "SHA256SUMS.txt"
+          if (-not (Test-Path $sumFile) -or ((Get-Item $sumFile).Length -eq 0)) {
+            Write-Error "Missing or empty SHA256SUMS.txt in $instDir"
+            exit 1
+          }
+          Write-Host "Verified $($installers.Count) installer artifact(s) and SHA256SUMS.txt."
+
+      - name: Upload Installer to Google Drive (Pre-Merge Folder)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
           if (-not "${{ secrets.RCLONE_REMOTE_CONFIG_B64 }}") {
-            Write-Error "CRITICAL: RCLONE_REMOTE_CONFIG_B64 is not set - cannot upload installer to Google Drive"
+            Write-Error "CRITICAL: RCLONE_REMOTE_CONFIG_B64 is not set - cannot upload pre-merge installer to Google Drive"
             exit 1
           }
 
           Write-Host "Setting up rclone..."
           Invoke-WebRequest -Uri "https://downloads.rclone.org/rclone-current-windows-amd64.zip" -OutFile "rclone.zip"
-          Expand-Archive -Path rclone.zip -DestinationPath . -Force
-          $rcloneExe = (Get-ChildItem -Path . -Filter "rclone.exe" -Recurse | Select-Object -First 1).FullName
+          Expand-Archive -Path rclone.zip -DestinationPath "$env:RUNNER_TEMP\rclone_inst" -Force
+          Remove-Item -Force rclone.zip -ErrorAction SilentlyContinue
+          $rcloneExe = (Get-ChildItem -Path "$env:RUNNER_TEMP\rclone_inst" -Filter "rclone.exe" -Recurse | Select-Object -First 1).FullName
 
           $rcloneConfigDir = "$env:USERPROFILE\.config\rclone"
           New-Item -ItemType Directory -Path $rcloneConfigDir -Force | Out-Null
@@ -399,22 +460,22 @@ jobs:
           [IO.File]::WriteAllBytes("$rcloneConfigDir\rclone.conf", $bytes)
 
           $versionFile = "Remet Install\Version_Include_var.wxi"
-          $versionContent = Get-Content $versionFile -Raw
-          if ($versionContent -match '<\?define\s+version=["'']?([^"''\s]+)["'']?\s*\?>') {
+          $versionContent = if (Test-Path $versionFile) { Get-Content $versionFile -Raw } else { "" }
+          if ($versionContent -match '<\?define\s+version=[''"]?([^''"\s]+)[''"]?\s*\?>') {
             $tagName = "v$($matches[1])"
           } else {
             $tagName = "latest"
           }
+          $safeBranch = $env:TARGET_BRANCH -replace '[^a-zA-Z0-9._-]', '-'
+          $shaShort = (git rev-parse --short=7 HEAD).Trim()
+          $folderName = "${tagName}_premerge_${safeBranch}_${shaShort}"
 
-          $destPath = "gdrive:Remet/Business XAI-MEDICA/Distributive/$tagName"
-          Write-Host "Uploading to $destPath via rclone"
+          $destPath = "gdrive:Remet/Business XAI-MEDICA/Distributive/$folderName/installer"
+          Write-Host "Uploading pre-merge installer to $destPath via rclone"
           & $rcloneExe copy "OutPut/remet/Inst/release" "$destPath" --progress --checksum
-          $releaseDoc = "docs/release/$tagName.md"
-          if (Test-Path $releaseDoc) {
-            Write-Host "Uploading release packet $releaseDoc to $destPath via rclone"
-            & $rcloneExe copy "$releaseDoc" "$destPath" --progress --checksum
-          }
+          $rc = $LASTEXITCODE
           Remove-Item "$rcloneConfigDir\rclone.conf" -Force -ErrorAction SilentlyContinue
+          if ($rc -ne 0) { exit $rc }
 
       - name: Post Final Commit Status
         if: always() && env.TARGET_SHA != ''
@@ -425,9 +486,9 @@ jobs:
         run: |
           $state = if ($env:JOB_STATUS -eq 'success') { 'success' } else { 'failure' }
           $desc = if ($state -eq 'success') {
-            "Release Win32/x64 & Installers built and uploaded"
+            "Release Win32/x64 & Installers built and uploaded to GDrive (pre-merge)"
           } else {
-            "Release or Installer build/upload failed (see public runner log)"
+            "Release or Installer build/GDrive upload failed (see public runner log)"
           }
           $headers = @{
             Authorization = "Bearer $env:PRIVATE_TOKEN"
