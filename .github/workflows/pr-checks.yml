@@ -148,6 +148,7 @@ jobs:
               "",
               f"- **Branch:** `{os.environ.get('HEAD_REF', '')}` → `{os.environ.get('BASE_REF', 'master')}`",
               f"- **Run:** [View Public Runner Log]({os.environ.get('RUN_URL', '')})",
+              "- **Policy:** Required merge checks: PR Gate Checks, Debug Win32/x64 + Unit Tests, Release + Installer Build & Upload",
               "",
           ]
 

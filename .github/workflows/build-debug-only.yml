@@ -23,6 +23,8 @@ jobs:
       PRIVATE_REPO: "XAI-Medica/Remet"
       RELEASES_REPO: "XAI-Medica/remet.releases"
       STATUS_CONTEXT: "Public Runner / MSBuild Debug Win32 & x64"
+      OutPut: ${{ github.workspace }}\OutPut
+      tmpProj: ${{ github.workspace }}\tmpProj
     steps:
       - name: Validate Secrets
         shell: pwsh
@@ -125,6 +127,80 @@ jobs:
       - name: Build Debug (x64)
         run: MSBuild.exe /m:1 Remet19.sln "/t:Clean;Build" /p:Configuration=Debug_Remet /p:Platform=x64 /v:minimal
 
+      - name: Stage Debug Runtime DLLs & Optional CI License
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vsBase = "${env:ProgramFiles}\Microsoft Visual Studio\2022"
+          $debugRedist = Get-ChildItem -Path $vsBase -Recurse -Directory -Filter "debug_nonredist" -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -notmatch '\\onecore\\' } |
+            Sort-Object FullName -Descending |
+            Select-Object -First 1
+          $ucrtX86 = Get-ChildItem -Path "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Recurse -Filter "ucrtbased.dll" -ErrorAction SilentlyContinue |
+            Where-Object { $_.DirectoryName -match '\\x86\\ucrt$' } | Sort-Object FullName -Descending | Select-Object -First 1
+          $ucrtX64 = Get-ChildItem -Path "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Recurse -Filter "ucrtbased.dll" -ErrorAction SilentlyContinue |
+            Where-Object { $_.DirectoryName -match '\\x64\\ucrt$' } | Sort-Object FullName -Descending | Select-Object -First 1
+
+          $arches = @(
+            @{ OutArch = "Win32"; VsArch = "x86"; SdkArch = "Win32"; IntelArch = "ia32";    Ucrt = if ($ucrtX86) { $ucrtX86.FullName } else { $null } },
+            @{ OutArch = "x64";   VsArch = "x64"; SdkArch = "x64";   IntelArch = "intel64"; Ucrt = if ($ucrtX64) { $ucrtX64.FullName } else { $null } }
+          )
+
+          foreach ($cfg in $arches) {
+            $buildDir = "OutPut\REMET\$($cfg.OutArch)\Debug"
+            $commonRemet = Join-Path $buildDir "Common Files\Remet"
+            New-Item -ItemType Directory -Path $commonRemet -Force | Out-Null
+
+            if ($debugRedist) {
+              foreach ($sub in @("Microsoft.VC143.DebugCRT", "Microsoft.VC143.DebugMFC", "Microsoft.VC143.DebugCXXAMP", "Microsoft.VC143.DebugOpenMP")) {
+                $srcSub = Join-Path $debugRedist.FullName "$($cfg.VsArch)\$sub"
+                if (Test-Path $srcSub) { Copy-Item "$srcSub\*.dll" -Destination $buildDir -Force }
+              }
+            }
+            if ($cfg.Ucrt) { Copy-Item $cfg.Ucrt -Destination $buildDir -Force }
+
+            $intelOmp = "Alpha_Sdk\Intel\redist\$($cfg.IntelArch)\compiler\libiomp5md.dll"
+            if (Test-Path $intelOmp) { Copy-Item $intelOmp -Destination $commonRemet -Force }
+
+            foreach ($p in @(
+              "Alpha_Sdk\NuGet.Repository\src\rmt_OpenSSL\bin\v141\$($cfg.SdkArch)\debug\dynamic\*.dll",
+              "Alpha_Sdk\NuGet.Repository\src\rmt_zlib\bin\v141\$($cfg.SdkArch)\debug\dynamic\*.dll"
+            )) {
+              if (Test-Path $p) { Copy-Item $p -Destination $buildDir -Force }
+            }
+            foreach ($p in @(
+              "Alpha_Sdk\NuGet.Repository\src\rmt_curl\bin\v141\$($cfg.SdkArch)\debug\dynamic\*.dll",
+              "Alpha_Sdk\NuGet.Repository\src\rmt_libssh2\bin\v141\$($cfg.SdkArch)\debug\dynamic\*.dll",
+              "Alpha_Sdk\NuGet.Repository\src\rmt_zlib\bin\v141\$($cfg.SdkArch)\debug\dynamic\*.dll",
+              "Alpha_Sdk\NuGet.Repository\src\rmt_openssl\bin\v141\$($cfg.SdkArch)\debug\dynamic\*.dll"
+            )) {
+              if (Test-Path $p) { Copy-Item $p -Destination $commonRemet -Force }
+            }
+
+            if ("${{ secrets.REMET_CI_LIC_B64 }}") {
+              $licBytes = [Convert]::FromBase64String("${{ secrets.REMET_CI_LIC_B64 }}")
+              [IO.File]::WriteAllBytes((Join-Path $buildDir "remet_ci.lic"), $licBytes)
+            }
+          }
+
+      - name: Setup Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+
+      - name: Install Python Unit Test Dependencies
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          if (Test-Path "scripts/ui_audit/requirements.txt") {
+            pip install -r scripts/ui_audit/requirements.txt
+          }
+
+      - name: Run All Unit Tests (C++ Win32/x64 + Python)
+        shell: pwsh
+        run: |
+          python scripts/run_unit_tests.py --arch both --require-all-arch --no-hardware --timeout 300
+
       # Encrypt debug artifacts if key is provided (keeps code 100% secret)
       - name: Encrypt Artifacts
         shell: pwsh
@@ -181,3 +257,197 @@ jobs:
         if: always()
         shell: pwsh
         run: Remove-Item -Recurse -Force OutPut, tmpProj, * -ErrorAction SilentlyContinue || $true
+
+  build-release-installer:
+    name: Release & Installer Build+Upload (Win32 & x64)
+    needs: build-debug
+    if: always() && (needs.build-debug.result == 'success')
+    runs-on: windows-2022
+    env:
+      TARGET_BRANCH: ${{ inputs.branch || github.event.client_payload.branch || 'master' }}
+      INPUT_SHA: ${{ inputs.commit_sha || github.event.client_payload.commit_sha || '' }}
+      STATUS_CONTEXT: "Public Runner / Release & Installer"
+      PRIVATE_REPO: "XAI-Medica/Remet"
+      RELEASES_REPO: "XAI-Medica/remet.releases"
+      OutPut: ${{ github.workspace }}\OutPut
+      tmpProj: ${{ github.workspace }}\tmpProj
+    steps:
+      - name: Validate Secrets
+        shell: pwsh
+        run: |
+          if (-not "${{ secrets.PRIVATE_REPO_TOKEN }}") {
+            Write-Error "CRITICAL: 'PRIVATE_REPO_TOKEN' secret is missing!"
+            exit 1
+          }
+
+      - name: Checkout Private Repository
+        uses: actions/checkout@v5
+        with:
+          repository: XAI-Medica/Remet
+          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          ref: ${{ env.INPUT_SHA || env.TARGET_BRANCH }}
+          lfs: false
+
+      - name: Resolve Target Commit SHA
+        shell: pwsh
+        run: |
+          $sha = if ($env:INPUT_SHA) { $env:INPUT_SHA } else { (git rev-parse HEAD).Trim() }
+          "TARGET_SHA=$sha" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Download Alpha SDK
+        shell: pwsh
+        env:
+          PRIVATE_TOKEN: ${{ secrets.PRIVATE_REPO_TOKEN }}
+        run: |
+          $headers = @{ 
+            Authorization = "Bearer $env:PRIVATE_TOKEN"
+            Accept = "application/octet-stream"
+          }
+          $release = Invoke-RestMethod -Uri "https://api.github.com/repos/$env:PRIVATE_REPO/releases/tags/alpha-sdk-v1" -Headers @{ Authorization = "Bearer $env:PRIVATE_TOKEN" }
+          $asset = $release.assets | Where-Object { $_.name -eq "Alpha_Sdk.zip" }
+          Invoke-WebRequest -Uri $asset.url -OutFile "Alpha_Sdk.zip" -Headers $headers
+          Expand-Archive -Path Alpha_Sdk.zip -DestinationPath . -Force
+          Remove-Item Alpha_Sdk.zip -Force
+
+      - name: Add MSBuild to PATH
+        uses: microsoft/setup-msbuild@v3
+
+      - name: Restore NuGet Packages
+        run: nuget restore Remet19.sln
+
+      - name: Build Release (Win32)
+        run: |
+          MSBuild.exe /m:1 Remet19.sln "/t:Clean;Build" /p:Configuration=Release_Remet /p:Platform=Win32 /v:minimal
+          MSBuild.exe /m:1 Remet19.sln /t:Build /p:Configuration=Release_OnlyNeurocom /p:Platform=Win32 /v:minimal
+          MSBuild.exe /m:1 Remet19.sln /t:Build /p:Configuration=Release_OnlyReocom /p:Platform=Win32 /v:minimal
+          MSBuild.exe /m:1 Remet19.sln /t:Build /p:Configuration=Release_OnlySpirocom /p:Platform=Win32 /v:minimal
+          MSBuild.exe /m:1 Remet19.sln /t:Build /p:Configuration=Release_OnlyStress /p:Platform=Win32 /v:minimal
+
+      - name: Build Release (x64)
+        run: |
+          MSBuild.exe /m:1 Remet19.sln "/t:Clean;Build" /p:Configuration=Release_Remet /p:Platform=x64 /v:minimal
+          MSBuild.exe /m:1 Remet19.sln /t:Build /p:Configuration=Release_OnlyNeurocom /p:Platform=x64 /v:minimal
+          MSBuild.exe /m:1 Remet19.sln /t:Build /p:Configuration=Release_OnlyReocom /p:Platform=x64 /v:minimal
+          MSBuild.exe /m:1 Remet19.sln /t:Build /p:Configuration=Release_OnlySpirocom /p:Platform=x64 /v:minimal
+          MSBuild.exe /m:1 Remet19.sln /t:Build /p:Configuration=Release_OnlyStress /p:Platform=x64 /v:minimal
+
+      - name: Build Installer (Win32 & x64)
+        run: |
+          MSBuild.exe /m:1 Install.sln /t:Rebuild /p:Configuration=Installer_Release /p:Platform=Win32
+          MSBuild.exe /m:1 Install.sln /t:Rebuild /p:Configuration=Installer_Release /p:Platform=x64
+
+      - name: Generate Installer SHA-256 Checksums
+        shell: pwsh
+        run: |
+          $instDir = "OutPut/remet/Inst/release"
+          if (Test-Path $instDir) {
+            $sumFile = Join-Path $instDir "SHA256SUMS.txt"
+            Remove-Item $sumFile -Force -ErrorAction SilentlyContinue
+            Get-ChildItem $instDir -Recurse -File | Sort-Object FullName | ForEach-Object {
+              $hash = (Get-FileHash -Path $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+              $rel = $_.FullName.Substring((Resolve-Path $instDir).Path.Length).TrimStart('\', '/')
+              "$hash  $rel" | Out-File -FilePath $sumFile -Append -Encoding utf8
+            }
+            Write-Host "Generated $sumFile"
+          }
+
+      - name: Upload Installer to External Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.RELEASES_REPO_TOKEN }}
+        run: |
+          if (-not $env:GH_TOKEN) {
+            Write-Error "CRITICAL: RELEASES_REPO_TOKEN secret missing - cannot upload installer"
+            exit 1
+          }
+          $versionFile = "Remet Install\Version_Include_var.wxi"
+          if (-not (Test-Path $versionFile)) {
+            Write-Error "Version file not found: $versionFile"
+            exit 1
+          }
+          $versionContent = Get-Content $versionFile -Raw
+          if ($versionContent -match '<\?define\s+version=["'']?([^"''\s]+)["'']?\s*\?>') {
+            $version = $matches[1]
+            $tagName = "v$version"
+            Write-Host "Detected version: $version (Tag: $tagName)"
+          } else {
+            Write-Error "Could not extract version from $versionFile"
+            exit 1
+          }
+
+          gh release create $tagName --repo $env:RELEASES_REPO --title "$tagName" --notes "Automated release for version $version" --prerelease --latest=false || Write-Host "Release already exists"
+          $files = Get-ChildItem "OutPut/remet/Inst/release" -Recurse -File | Select-Object -ExpandProperty FullName
+          gh release upload $tagName $files --repo $env:RELEASES_REPO --clobber
+          Write-Host "Successfully uploaded installer to $env:RELEASES_REPO"
+
+      - name: Upload Installer to Google Drive
+        shell: pwsh
+        run: |
+          if (-not "${{ secrets.RCLONE_REMOTE_CONFIG_B64 }}") {
+            Write-Error "CRITICAL: RCLONE_REMOTE_CONFIG_B64 is not set - cannot upload installer to Google Drive"
+            exit 1
+          }
+
+          Write-Host "Setting up rclone..."
+          Invoke-WebRequest -Uri "https://downloads.rclone.org/rclone-current-windows-amd64.zip" -OutFile "rclone.zip"
+          Expand-Archive -Path rclone.zip -DestinationPath . -Force
+          $rcloneExe = (Get-ChildItem -Path . -Filter "rclone.exe" -Recurse | Select-Object -First 1).FullName
+
+          $rcloneConfigDir = "$env:USERPROFILE\.config\rclone"
+          New-Item -ItemType Directory -Path $rcloneConfigDir -Force | Out-Null
+          $bytes = [Convert]::FromBase64String("${{ secrets.RCLONE_REMOTE_CONFIG_B64 }}")
+          [IO.File]::WriteAllBytes("$rcloneConfigDir\rclone.conf", $bytes)
+
+          $versionFile = "Remet Install\Version_Include_var.wxi"
+          $versionContent = Get-Content $versionFile -Raw
+          if ($versionContent -match '<\?define\s+version=["'']?([^"''\s]+)["'']?\s*\?>') {
+            $tagName = "v$($matches[1])"
+          } else {
+            $tagName = "latest"
+          }
+
+          $destPath = "gdrive:Remet/Business XAI-MEDICA/Distributive/$tagName"
+          Write-Host "Uploading to $destPath via rclone"
+          & $rcloneExe copy "OutPut/remet/Inst/release" "$destPath" --progress --checksum
+          $releaseDoc = "docs/release/$tagName.md"
+          if (Test-Path $releaseDoc) {
+            Write-Host "Uploading release packet $releaseDoc to $destPath via rclone"
+            & $rcloneExe copy "$releaseDoc" "$destPath" --progress --checksum
+          }
+          Remove-Item "$rcloneConfigDir\rclone.conf" -Force -ErrorAction SilentlyContinue
+
+      - name: Post Final Commit Status
+        if: always() && env.TARGET_SHA != ''
+        shell: pwsh
+        env:
+          PRIVATE_TOKEN: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          JOB_STATUS: ${{ job.status }}
+        run: |
+          $state = if ($env:JOB_STATUS -eq 'success') { 'success' } else { 'failure' }
+          $desc = if ($state -eq 'success') {
+            "Release Win32/x64 & Installers built and uploaded"
+          } else {
+            "Release or Installer build/upload failed (see public runner log)"
+          }
+          $headers = @{
+            Authorization = "Bearer $env:PRIVATE_TOKEN"
+            Accept = "application/vnd.github.v3+json"
+          }
+          $body = @{
+            state = $state
+            target_url = "https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+            description = $desc
+            context = $env:STATUS_CONTEXT
+          } | ConvertTo-Json
+          try {
+            Invoke-RestMethod -Method Post -Uri "https://api.github.com/repos/$env:PRIVATE_REPO/statuses/$env:TARGET_SHA" -Headers $headers -Body $body -ContentType "application/json" | Out-Null
+            Write-Host "Posted '$state' status to $env:PRIVATE_REPO @ $env:TARGET_SHA"
+          } catch {
+            Write-Warning "Could not post final commit status: $_"
+          }
+
+      - name: Clean Runner Workspace
+        if: always()
+        shell: pwsh
+        run: |
+          Remove-Item -Recurse -Force OutPut, tmpProj, * -ErrorAction SilentlyContinue || $true
