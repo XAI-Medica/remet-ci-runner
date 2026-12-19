@@ -1,0 +1,687 @@
+name: Pre-Merge Verification (Public Runner)
+
+on:
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: 'Branch in private repo'
+        required: true
+        default: 'master'
+      commit_sha:
+        description: 'Optional exact commit SHA in private repo for status reporting'
+        required: false
+        default: ''
+  repository_dispatch:
+    types: [pre-merge-check]
+
+jobs:
+  build-debug:
+    runs-on: windows-2022
+    env:
+      TARGET_BRANCH: ${{ inputs.branch || github.event.client_payload.branch || 'master' }}
+      INPUT_SHA: ${{ inputs.commit_sha || github.event.client_payload.commit_sha || '' }}
+      PRIVATE_REPO: "XAI-Medica/Remet"
+      RELEASES_REPO: "XAI-Medica/remet.releases"
+      STATUS_CONTEXT: "Public Runner / MSBuild Debug Win32 & x64"
+      OutPut: ${{ github.workspace }}\OutPut
+      tmpProj: ${{ github.workspace }}\tmpProj
+    steps:
+      - name: Validate Secrets
+        shell: pwsh
+        run: |
+          if (-not "${{ secrets.PRIVATE_REPO_TOKEN }}") {
+            Write-Error "CRITICAL: 'PRIVATE_REPO_TOKEN' secret is missing!"
+            exit 1
+          }
+
+      - name: Set Pending Commit Status (when SHA provided)
+        if: env.INPUT_SHA != ''
+        shell: pwsh
+        env:
+          PRIVATE_TOKEN: ${{ secrets.PRIVATE_REPO_TOKEN }}
+        run: |
+          "TARGET_SHA=$env:INPUT_SHA" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          $headers = @{
+            Authorization = "Bearer $env:PRIVATE_TOKEN"
+            Accept = "application/vnd.github.v3+json"
+          }
+          $body = @{
+            state = "pending"
+            target_url = "https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+            description = "Building Debug_Remet Win32 & x64 on public runner..."
+            context = $env:STATUS_CONTEXT
+          } | ConvertTo-Json
+          try {
+            Invoke-RestMethod -Method Post -Uri "https://api.github.com/repos/$env:PRIVATE_REPO/statuses/$env:INPUT_SHA" -Headers $headers -Body $body -ContentType "application/json" | Out-Null
+          } catch {
+            Write-Warning "Could not post pending commit status: $_"
+          }
+
+      - name: Checkout Private Repository
+        uses: actions/checkout@v5
+        with:
+          repository: XAI-Medica/Remet
+          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          ref: ${{ env.INPUT_SHA || env.TARGET_BRANCH }}
+          lfs: false
+
+      - name: Pin Exact Commit and Ensure Pending Status
+        shell: pwsh
+        env:
+          PRIVATE_TOKEN: ${{ secrets.PRIVATE_REPO_TOKEN }}
+        run: |
+          $headSha = (git rev-parse HEAD).Trim()
+          if ($env:INPUT_SHA -and ($headSha -ne $env:INPUT_SHA)) {
+            Write-Host "Checked out branch head $headSha differs from requested $env:INPUT_SHA; fetching exact commit..."
+            git fetch --depth=1 origin $env:INPUT_SHA
+            if ($LASTEXITCODE -eq 0) {
+              git checkout $env:INPUT_SHA
+              $headSha = (git rev-parse HEAD).Trim()
+            } else {
+              Write-Warning "Could not fetch $env:INPUT_SHA directly; continuing with $headSha"
+            }
+          }
+          if (-not $env:TARGET_SHA) {
+            "TARGET_SHA=$headSha" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            $headers = @{
+              Authorization = "Bearer $env:PRIVATE_TOKEN"
+              Accept = "application/vnd.github.v3+json"
+            }
+            $body = @{
+              state = "pending"
+              target_url = "https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+              description = "Building Debug_Remet Win32 & x64 on public runner..."
+              context = $env:STATUS_CONTEXT
+            } | ConvertTo-Json
+            try {
+              Invoke-RestMethod -Method Post -Uri "https://api.github.com/repos/$env:PRIVATE_REPO/statuses/$headSha" -Headers $headers -Body $body -ContentType "application/json" | Out-Null
+            } catch {
+              Write-Warning "Could not post pending commit status: $_"
+            }
+          }
+
+      - name: Download Alpha SDK
+        shell: pwsh
+        env:
+          PRIVATE_TOKEN: ${{ secrets.PRIVATE_REPO_TOKEN }}
+        run: |
+          $headers = @{ 
+            Authorization = "Bearer $env:PRIVATE_TOKEN"
+            Accept = "application/octet-stream"
+          }
+          $release = Invoke-RestMethod -Uri "https://api.github.com/repos/$env:PRIVATE_REPO/releases/tags/alpha-sdk-v1" -Headers @{ Authorization = "Bearer $env:PRIVATE_TOKEN" }
+          $asset = $release.assets | Where-Object { $_.name -eq "Alpha_Sdk.zip" }
+          Invoke-WebRequest -Uri $asset.url -OutFile "Alpha_Sdk.zip" -Headers $headers
+          Expand-Archive -Path Alpha_Sdk.zip -DestinationPath . -Force
+          Remove-Item Alpha_Sdk.zip -Force
+
+      - name: Add MSBuild to PATH
+        uses: microsoft/setup-msbuild@v3
+
+      - name: Restore NuGet Packages
+        run: nuget restore Remet19.sln
+
+      - name: Build Debug (Win32)
+        run: MSBuild.exe /m:1 Remet19.sln "/t:Clean;Build" /p:Configuration=Debug_Remet /p:Platform=Win32 /v:minimal
+
+      - name: Build Debug (x64)
+        run: MSBuild.exe /m:1 Remet19.sln "/t:Clean;Build" /p:Configuration=Debug_Remet /p:Platform=x64 /v:minimal
+
+      - name: Stage Debug Runtime DLLs & Optional CI License
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vsBase = "${env:ProgramFiles}\Microsoft Visual Studio\2022"
+          $debugRedist = Get-ChildItem -Path $vsBase -Recurse -Directory -Filter "debug_nonredist" -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -notmatch '\\onecore\\' } |
+            Sort-Object FullName -Descending |
+            Select-Object -First 1
+          $ucrtX86 = Get-ChildItem -Path "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Recurse -Filter "ucrtbased.dll" -ErrorAction SilentlyContinue |
+            Where-Object { $_.DirectoryName -match '\\x86\\ucrt$' } | Sort-Object FullName -Descending | Select-Object -First 1
+          $ucrtX64 = Get-ChildItem -Path "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Recurse -Filter "ucrtbased.dll" -ErrorAction SilentlyContinue |
+            Where-Object { $_.DirectoryName -match '\\x64\\ucrt$' } | Sort-Object FullName -Descending | Select-Object -First 1
+
+          $arches = @(
+            @{ OutArch = "Win32"; VsArch = "x86"; SdkArch = "Win32"; IntelArch = "ia32";    Ucrt = if ($ucrtX86) { $ucrtX86.FullName } else { $null } },
+            @{ OutArch = "x64";   VsArch = "x64"; SdkArch = "x64";   IntelArch = "intel64"; Ucrt = if ($ucrtX64) { $ucrtX64.FullName } else { $null } }
+          )
+
+          foreach ($cfg in $arches) {
+            $buildDir = "OutPut\REMET\$($cfg.OutArch)\Debug"
+            $commonRemet = Join-Path $buildDir "Common Files\Remet"
+            New-Item -ItemType Directory -Path $commonRemet -Force | Out-Null
+
+            if ($debugRedist) {
+              foreach ($sub in @("Microsoft.VC143.DebugCRT", "Microsoft.VC143.DebugMFC", "Microsoft.VC143.DebugCXXAMP", "Microsoft.VC143.DebugOpenMP")) {
+                $srcSub = Join-Path $debugRedist.FullName "$($cfg.VsArch)\$sub"
+                if (Test-Path $srcSub) { Copy-Item "$srcSub\*.dll" -Destination $buildDir -Force }
+              }
+            }
+            if ($cfg.Ucrt) { Copy-Item $cfg.Ucrt -Destination $buildDir -Force }
+
+            $intelOmp = "Alpha_Sdk\Intel\redist\$($cfg.IntelArch)\compiler\libiomp5md.dll"
+            if (Test-Path $intelOmp) { Copy-Item $intelOmp -Destination $commonRemet -Force }
+
+            foreach ($p in @(
+              "Alpha_Sdk\NuGet.Repository\src\rmt_OpenSSL\bin\v141\$($cfg.SdkArch)\debug\dynamic\*.dll",
+              "Alpha_Sdk\NuGet.Repository\src\rmt_zlib\bin\v141\$($cfg.SdkArch)\debug\dynamic\*.dll"
+            )) {
+              if (Test-Path $p) { Copy-Item $p -Destination $buildDir -Force }
+            }
+            foreach ($p in @(
+              "Alpha_Sdk\NuGet.Repository\src\rmt_curl\bin\v141\$($cfg.SdkArch)\debug\dynamic\*.dll",
+              "Alpha_Sdk\NuGet.Repository\src\rmt_libssh2\bin\v141\$($cfg.SdkArch)\debug\dynamic\*.dll",
+              "Alpha_Sdk\NuGet.Repository\src\rmt_zlib\bin\v141\$($cfg.SdkArch)\debug\dynamic\*.dll",
+              "Alpha_Sdk\NuGet.Repository\src\rmt_openssl\bin\v141\$($cfg.SdkArch)\debug\dynamic\*.dll"
+            )) {
+              if (Test-Path $p) { Copy-Item $p -Destination $commonRemet -Force }
+            }
+
+            if ("${{ secrets.REMET_CI_LIC_B64 }}") {
+              $licBytes = [Convert]::FromBase64String("${{ secrets.REMET_CI_LIC_B64 }}")
+              [IO.File]::WriteAllBytes((Join-Path $buildDir "remet_ci.lic"), $licBytes)
+            }
+          }
+
+      - name: Setup Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+
+      - name: Install Python Unit Test Dependencies
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          if (Test-Path "scripts/ui_audit/requirements.txt") {
+            pip install -r scripts/ui_audit/requirements.txt
+          }
+
+      - name: Install DirectX 9 Runtime (d3dx9) if Missing
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.RELEASES_REPO_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $has64 = @(Get-ChildItem "$env:WINDIR\System32\d3dx9_*.dll" -ErrorAction SilentlyContinue).Count -gt 0
+          $has32 = @(Get-ChildItem "$env:WINDIR\SysWOW64\d3dx9_*.dll" -ErrorAction SilentlyContinue).Count -gt 0
+          if ($has64 -and $has32) {
+            Write-Host "DirectX 9 (d3dx9_*.dll) already present in System32 and SysWOW64."
+            return
+          }
+
+          $dxDir = "$env:RUNNER_TEMP\directx9"
+          $dxExtract = "$dxDir\extracted"
+          Remove-Item -Recurse -Force $dxDir -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Path $dxExtract -Force | Out-Null
+
+          $dxUrl = "https://github.com/XAI-Medica/remet.releases/releases/download/other-distr-v1/DirectXInstaller.exe"
+          $exePath = "$dxDir\DirectXInstaller.exe"
+          $downloaded = $false
+
+          try {
+            Write-Host "Downloading DirectXInstaller.exe from $dxUrl ..."
+            Invoke-WebRequest -Uri $dxUrl -OutFile $exePath -UseBasicParsing
+            if ((Test-Path $exePath) -and ((Get-Item $exePath).Length -gt 100000)) {
+              $downloaded = $true
+            }
+          } catch {
+            Write-Warning "Direct download failed: $_"
+          }
+
+          if (-not $downloaded -and $env:GH_TOKEN) {
+            Write-Host "Trying gh release download fallback for DirectXInstaller.exe..."
+            gh release download other-distr-v1 --repo XAI-Medica/remet.releases --pattern "DirectXInstaller.exe" --dir $dxDir --clobber
+            if ((Test-Path $exePath) -and ((Get-Item $exePath).Length -gt 100000)) {
+              $downloaded = $true
+            }
+          }
+
+          if (-not $downloaded) {
+            Write-Error "Failed to download DirectXInstaller.exe from $dxUrl"
+            exit 1
+          }
+
+          Write-Host "Installing DirectX 9 Runtime ($exePath)..."
+          $p = Start-Process -FilePath $exePath -ArgumentList "/Q", "/T:`"$dxExtract`"" -Wait -PassThru
+          $dxSetup = Get-ChildItem -Path $dxExtract -Filter "DXSETUP.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($dxSetup) {
+            Write-Host "Running $($dxSetup.FullName) /silent ..."
+            $proc = Start-Process -FilePath $dxSetup.FullName -ArgumentList "/silent" -Wait -PassThru
+            if ($proc.ExitCode -ne 0) {
+              Write-Error "DXSETUP.exe failed with exit code $($proc.ExitCode)"
+              exit $proc.ExitCode
+            }
+          } else {
+            Write-Host "No DXSETUP.exe extracted (exit=$($p.ExitCode)); trying silent installer flags..."
+            $p2 = Start-Process -FilePath $exePath -ArgumentList "/silent" -Wait -PassThru
+            if ($p2.ExitCode -ne 0) {
+              $p3 = Start-Process -FilePath $exePath -ArgumentList "/Q" -Wait -PassThru
+              if ($p3.ExitCode -ne 0) {
+                Write-Error "DirectXInstaller.exe failed with exit code $($p3.ExitCode)"
+                exit $p3.ExitCode
+              }
+            }
+          }
+
+          $has64After = @(Get-ChildItem "$env:WINDIR\System32\d3dx9_*.dll" -ErrorAction SilentlyContinue).Count -gt 0
+          $has32After = @(Get-ChildItem "$env:WINDIR\SysWOW64\d3dx9_*.dll" -ErrorAction SilentlyContinue).Count -gt 0
+          Write-Host "DirectX check after install: System32=$has64After, SysWOW64=$has32After"
+          if (-not ($has64After -and $has32After)) {
+            Write-Error "d3dx9_*.dll still missing after DirectX installation!"
+            exit 1
+          }
+          Remove-Item -Recurse -Force $dxDir -ErrorAction SilentlyContinue
+
+      - name: Pre-Launch DLL Dependency Check
+        shell: python
+        run: |
+          import os, pathlib, struct
+
+          def parse_static_imports(p: pathlib.Path) -> list[str]:
+              data = p.read_bytes()
+              if len(data) < 0x40 or data[:2] != b"MZ":
+                  return []
+              pe = struct.unpack_from("<I", data, 0x3C)[0]
+              if data[pe:pe + 4] != b"PE\0\0":
+                  return []
+              magic = struct.unpack_from("<H", data, pe + 24)[0]
+              opt_off = pe + 24
+              dd_off = opt_off + (96 if magic == 0x10B else 112)
+              imp_rva, _ = struct.unpack_from("<II", data, dd_off + 8)
+              if not imp_rva:
+                  return []
+              nsec = struct.unpack_from("<H", data, pe + 6)[0]
+              opt_sz = struct.unpack_from("<H", data, pe + 20)[0]
+              sec_off = opt_off + opt_sz
+              secs = []
+              for i in range(nsec):
+                  o = sec_off + i * 40
+                  vsize, vaddr, rsize, rptr = struct.unpack_from("<IIII", data, o + 8)
+                  secs.append((vaddr, max(vsize, rsize), rptr))
+
+              def rva2off(rva: int):
+                  for va, sz, rp in secs:
+                      if va <= rva < va + sz:
+                          return rp + (rva - va)
+                  return None
+
+              off = rva2off(imp_rva)
+              dlls: list[str] = []
+              while off is not None:
+                  name_rva = struct.unpack_from("<I", data, off + 12)[0]
+                  if name_rva == 0:
+                      break
+                  noff = rva2off(name_rva)
+                  if noff is None:
+                      break
+                  end = data.index(b"\0", noff)
+                  dlls.append(data[noff:end].decode("ascii", errors="replace"))
+                  off += 20
+              return dlls
+
+          arches = [
+              ("Win32", pathlib.Path("OutPut/REMET/Win32/Debug"), pathlib.Path(r"C:\Windows\SysWOW64")),
+              ("x64", pathlib.Path("OutPut/REMET/x64/Debug"), pathlib.Path(r"C:\Windows\System32")),
+          ]
+          missing_total = 0
+          for arch_name, build_dir, sys_dir in arches:
+              if not build_dir.is_dir():
+                  print(f"::warning::[DLL-CHECK] {arch_name}: build directory missing: {build_dir}")
+                  continue
+              search_dirs = [
+                  build_dir,
+                  build_dir / "Common Files" / "Remet",
+                  build_dir / "Common Files" / "Remet" / "DataBase",
+                  sys_dir,
+              ]
+              available = set()
+              for sd in search_dirs:
+                  if sd.is_dir():
+                      for item in sd.iterdir():
+                          if item.is_file():
+                              available.add(item.name.lower())
+
+              modules = []
+              remet_exe = build_dir / "Remet.exe"
+              if remet_exe.is_file():
+                  modules.append(remet_exe)
+              for pat in ("*.dll", "Common Files/Remet/*.dll", "Common Files/Remet/DataBase/*.dll", "Plugins/*.dll"):
+                  modules.extend(build_dir.glob(pat))
+
+              missing_by_dll: dict[str, set[str]] = {}
+              for mod in modules:
+                  for imp in parse_static_imports(mod):
+                      low = imp.lower()
+                      if low.startswith(("api-ms-win-", "ext-ms-")):
+                          continue
+                      if low not in available:
+                          missing_by_dll.setdefault(imp, set()).add(mod.name)
+
+              if missing_by_dll:
+                  missing_total += len(missing_by_dll)
+                  print(f"::warning::[DLL-CHECK] {arch_name}: {len(missing_by_dll)} missing static import(s):")
+                  for dll_name, callers in sorted(missing_by_dll.items()):
+                      sample = ", ".join(sorted(callers)[:5])
+                      print(f"  - {dll_name} (imported by: {sample})")
+              else:
+                  print(f"[DLL-CHECK] {arch_name}: all static imports resolved ({len(modules)} modules).")
+
+      - name: Run All Unit Tests (C++ Win32/x64 + Python)
+        shell: pwsh
+        env:
+          PYTHONUTF8: "1"
+          PYTHONIOENCODING: "utf-8"
+        run: |
+          python scripts/run_unit_tests.py --arch both --require-all-arch --no-hardware --timeout 300
+
+      - name: Upload Debug Builds to Google Drive (Pre-Merge Folder)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not "${{ secrets.RCLONE_REMOTE_CONFIG_B64 }}") {
+            Write-Error "CRITICAL: RCLONE_REMOTE_CONFIG_B64 is not set - cannot upload pre-merge debug builds to Google Drive"
+            exit 1
+          }
+
+          $versionFile = "Remet Install\Version_Include_var.wxi"
+          $versionContent = if (Test-Path $versionFile) { Get-Content $versionFile -Raw } else { "" }
+          if ($versionContent -match '<\?define\s+version=[''"]?([^''"\s]+)[''"]?\s*\?>') {
+            $tagName = "v$($matches[1])"
+          } else {
+            $tagName = "latest"
+          }
+          $safeBranch = $env:TARGET_BRANCH -replace '[^a-zA-Z0-9._-]', '-'
+          $shaShort = (git rev-parse --short=7 HEAD).Trim()
+          $folderName = "${tagName}_premerge_${safeBranch}_${shaShort}"
+
+          $pkgDir = "$env:RUNNER_TEMP\premerge_debug"
+          Remove-Item -Recurse -Force $pkgDir -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Path $pkgDir -Force | Out-Null
+
+          $sevenZip = (Get-Command 7z -ErrorAction SilentlyContinue).Source
+          if (-not $sevenZip -and (Test-Path "$env:ProgramFiles\7-Zip\7z.exe")) { $sevenZip = "$env:ProgramFiles\7-Zip\7z.exe" }
+          if (-not $sevenZip) {
+            Write-Error "7z.exe not found on runner"
+            exit 1
+          }
+
+          foreach ($arch in @("Win32", "x64")) {
+            $srcDir = "OutPut\REMET\$arch\Debug"
+            if (Test-Path $srcDir) {
+              $arcPath = "$pkgDir\Remet-Debug-$arch-$folderName.7z"
+              Push-Location $srcDir
+              try {
+                & $sevenZip a -t7z -m0=lzma2 -mx=5 "$arcPath" * "-xr!*.pdb" "-xr!*.ilk" "-xr!remet_ci.lic" | Out-Null
+                if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+              } finally {
+                Pop-Location
+              }
+            }
+          }
+
+          $reportHtml = "OutPut\test_reports\unit_test_report.html"
+          if (Test-Path $reportHtml) {
+            Copy-Item $reportHtml -Destination "$pkgDir\unit_test_report.html" -Force
+          }
+
+          Write-Host "Setting up rclone..."
+          Invoke-WebRequest -Uri "https://downloads.rclone.org/rclone-current-windows-amd64.zip" -OutFile "rclone.zip"
+          Expand-Archive -Path rclone.zip -DestinationPath "$env:RUNNER_TEMP\rclone" -Force
+          Remove-Item -Force rclone.zip -ErrorAction SilentlyContinue
+          $rcloneExe = (Get-ChildItem -Path "$env:RUNNER_TEMP\rclone" -Filter "rclone.exe" -Recurse | Select-Object -First 1).FullName
+
+          $rcloneConfigDir = "$env:USERPROFILE\.config\rclone"
+          New-Item -ItemType Directory -Path $rcloneConfigDir -Force | Out-Null
+          $bytes = [Convert]::FromBase64String("${{ secrets.RCLONE_REMOTE_CONFIG_B64 }}")
+          [IO.File]::WriteAllBytes("$rcloneConfigDir\rclone.conf", $bytes)
+
+          $destPath = "gdrive:Remet/Business XAI-MEDICA/Distributive/$folderName/debug"
+          Write-Host "Uploading pre-merge Debug builds to $destPath"
+          & $rcloneExe copy "$pkgDir" "$destPath" --progress --checksum
+          $rc = $LASTEXITCODE
+          Remove-Item "$rcloneConfigDir\rclone.conf" -Force -ErrorAction SilentlyContinue
+          Remove-Item -Recurse -Force $pkgDir -ErrorAction SilentlyContinue
+          if ($rc -ne 0) { exit $rc }
+
+      # Encrypt debug artifacts if key is provided (keeps code 100% secret)
+      - name: Encrypt Artifacts
+        shell: pwsh
+        env:
+          KEY: ${{ secrets.ARTIFACTS_ENCRYPTION_KEY }}
+        run: |
+          if ($env:KEY) {
+            $safeBranch = $env:TARGET_BRANCH -replace '[^a-zA-Z0-9._-]', '-'
+            7z a -p"$env:KEY" -mhe=on "encrypted-debug-$safeBranch.7z" OutPut/
+            echo "UPLOAD_ENCRYPTED=true" >> $env:GITHUB_ENV
+          } else {
+            Write-Host "ARTIFACTS_ENCRYPTION_KEY not set. Skipping public artifact upload to keep binaries private."
+          }
+
+      - name: Upload Encrypted Artifact
+        if: env.UPLOAD_ENCRYPTED == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: encrypted-debug
+          path: encrypted-debug-*.7z
+          retention-days: 7
+
+      - name: Post Final Commit Status
+        if: always() && env.TARGET_SHA != ''
+        shell: pwsh
+        env:
+          PRIVATE_TOKEN: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          JOB_STATUS: ${{ job.status }}
+        run: |
+          $state = if ($env:JOB_STATUS -eq 'success') { 'success' } else { 'failure' }
+          $desc = if ($state -eq 'success') {
+            "Debug_Remet Win32 & x64 compiled successfully"
+          } else {
+            "Debug_Remet Win32/x64 build failed (see public runner log)"
+          }
+          $headers = @{
+            Authorization = "Bearer $env:PRIVATE_TOKEN"
+            Accept = "application/vnd.github.v3+json"
+          }
+          $body = @{
+            state = $state
+            target_url = "https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+            description = $desc
+            context = $env:STATUS_CONTEXT
+          } | ConvertTo-Json
+          try {
+            Invoke-RestMethod -Method Post -Uri "https://api.github.com/repos/$env:PRIVATE_REPO/statuses/$env:TARGET_SHA" -Headers $headers -Body $body -ContentType "application/json" | Out-Null
+            Write-Host "Posted '$state' status to $env:PRIVATE_REPO @ $env:TARGET_SHA"
+          } catch {
+            Write-Warning "Could not post final commit status: $_"
+          }
+
+      - name: Clean Workspace
+        if: always()
+        shell: pwsh
+        run: Remove-Item -Recurse -Force OutPut, tmpProj, * -ErrorAction SilentlyContinue || $true
+
+  build-release-installer:
+    name: Release & Installer Build+GDrive Check (Win32 & x64)
+    needs: build-debug
+    if: always() && (needs.build-debug.result == 'success')
+    runs-on: windows-2022
+    env:
+      TARGET_BRANCH: ${{ inputs.branch || github.event.client_payload.branch || 'master' }}
+      INPUT_SHA: ${{ inputs.commit_sha || github.event.client_payload.commit_sha || '' }}
+      STATUS_CONTEXT: "Public Runner / Release & Installer"
+      PRIVATE_REPO: "XAI-Medica/Remet"
+      OutPut: ${{ github.workspace }}\OutPut
+      tmpProj: ${{ github.workspace }}\tmpProj
+    steps:
+      - name: Validate Secrets
+        shell: pwsh
+        run: |
+          if (-not "${{ secrets.PRIVATE_REPO_TOKEN }}") {
+            Write-Error "CRITICAL: 'PRIVATE_REPO_TOKEN' secret is missing!"
+            exit 1
+          }
+
+      - name: Checkout Private Repository
+        uses: actions/checkout@v5
+        with:
+          repository: XAI-Medica/Remet
+          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          ref: ${{ env.INPUT_SHA || env.TARGET_BRANCH }}
+          lfs: false
+
+      - name: Resolve Target Commit SHA
+        shell: pwsh
+        run: |
+          $sha = if ($env:INPUT_SHA) { $env:INPUT_SHA } else { (git rev-parse HEAD).Trim() }
+          "TARGET_SHA=$sha" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Download Alpha SDK
+        shell: pwsh
+        env:
+          PRIVATE_TOKEN: ${{ secrets.PRIVATE_REPO_TOKEN }}
+        run: |
+          $headers = @{ 
+            Authorization = "Bearer $env:PRIVATE_TOKEN"
+            Accept = "application/octet-stream"
+          }
+          $release = Invoke-RestMethod -Uri "https://api.github.com/repos/$env:PRIVATE_REPO/releases/tags/alpha-sdk-v1" -Headers @{ Authorization = "Bearer $env:PRIVATE_TOKEN" }
+          $asset = $release.assets | Where-Object { $_.name -eq "Alpha_Sdk.zip" }
+          Invoke-WebRequest -Uri $asset.url -OutFile "Alpha_Sdk.zip" -Headers $headers
+          Expand-Archive -Path Alpha_Sdk.zip -DestinationPath . -Force
+          Remove-Item Alpha_Sdk.zip -Force
+
+      - name: Add MSBuild to PATH
+        uses: microsoft/setup-msbuild@v3
+
+      - name: Restore NuGet Packages
+        run: nuget restore Remet19.sln
+
+      - name: Build Release (Win32)
+        run: |
+          MSBuild.exe /m:1 Remet19.sln "/t:Clean;Build" /p:Configuration=Release_Remet /p:Platform=Win32 /v:minimal
+          MSBuild.exe /m:1 Remet19.sln /t:Build /p:Configuration=Release_OnlyNeurocom /p:Platform=Win32 /v:minimal
+          MSBuild.exe /m:1 Remet19.sln /t:Build /p:Configuration=Release_OnlyReocom /p:Platform=Win32 /v:minimal
+          MSBuild.exe /m:1 Remet19.sln /t:Build /p:Configuration=Release_OnlySpirocom /p:Platform=Win32 /v:minimal
+          MSBuild.exe /m:1 Remet19.sln /t:Build /p:Configuration=Release_OnlyStress /p:Platform=Win32 /v:minimal
+
+      - name: Build Release (x64)
+        run: |
+          MSBuild.exe /m:1 Remet19.sln "/t:Clean;Build" /p:Configuration=Release_Remet /p:Platform=x64 /v:minimal
+          MSBuild.exe /m:1 Remet19.sln /t:Build /p:Configuration=Release_OnlyNeurocom /p:Platform=x64 /v:minimal
+          MSBuild.exe /m:1 Remet19.sln /t:Build /p:Configuration=Release_OnlyReocom /p:Platform=x64 /v:minimal
+          MSBuild.exe /m:1 Remet19.sln /t:Build /p:Configuration=Release_OnlySpirocom /p:Platform=x64 /v:minimal
+          MSBuild.exe /m:1 Remet19.sln /t:Build /p:Configuration=Release_OnlyStress /p:Platform=x64 /v:minimal
+
+      - name: Build Installer (Win32 & x64)
+        run: |
+          MSBuild.exe /m:1 Install.sln /t:Rebuild /p:Configuration=Installer_Release /p:Platform=Win32
+          MSBuild.exe /m:1 Install.sln /t:Rebuild /p:Configuration=Installer_Release /p:Platform=x64
+
+      - name: Generate Installer SHA-256 Checksums
+        shell: pwsh
+        run: |
+          $instDir = "OutPut/remet/Inst/release"
+          if (Test-Path $instDir) {
+            $sumFile = Join-Path $instDir "SHA256SUMS.txt"
+            Remove-Item $sumFile -Force -ErrorAction SilentlyContinue
+            Get-ChildItem $instDir -Recurse -File | Sort-Object FullName | ForEach-Object {
+              $hash = (Get-FileHash -Path $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+              $rel = $_.FullName.Substring((Resolve-Path $instDir).Path.Length).TrimStart('\', '/')
+              "$hash  $rel" | Out-File -FilePath $sumFile -Append -Encoding utf8
+            }
+            Write-Host "Generated $sumFile"
+          }
+
+      - name: Verify Installer & Checksums Artifacts
+        shell: pwsh
+        run: |
+          $instDir = "OutPut/remet/Inst/release"
+          if (-not (Test-Path $instDir)) {
+            Write-Error "Installer output directory not found: $instDir"
+            exit 1
+          }
+          $installers = Get-ChildItem $instDir -Recurse -File | Where-Object { $_.Extension -in @('.exe', '.msi') }
+          if (-not $installers -or $installers.Count -eq 0) {
+            Write-Error "No .exe or .msi installer files produced under $instDir"
+            exit 1
+          }
+          $sumFile = Join-Path $instDir "SHA256SUMS.txt"
+          if (-not (Test-Path $sumFile) -or ((Get-Item $sumFile).Length -eq 0)) {
+            Write-Error "Missing or empty SHA256SUMS.txt in $instDir"
+            exit 1
+          }
+          Write-Host "Verified $($installers.Count) installer artifact(s) and SHA256SUMS.txt."
+
+      - name: Upload Installer to Google Drive (Pre-Merge Folder)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not "${{ secrets.RCLONE_REMOTE_CONFIG_B64 }}") {
+            Write-Error "CRITICAL: RCLONE_REMOTE_CONFIG_B64 is not set - cannot upload pre-merge installer to Google Drive"
+            exit 1
+          }
+
+          Write-Host "Setting up rclone..."
+          Invoke-WebRequest -Uri "https://downloads.rclone.org/rclone-current-windows-amd64.zip" -OutFile "rclone.zip"
+          Expand-Archive -Path rclone.zip -DestinationPath "$env:RUNNER_TEMP\rclone_inst" -Force
+          Remove-Item -Force rclone.zip -ErrorAction SilentlyContinue
+          $rcloneExe = (Get-ChildItem -Path "$env:RUNNER_TEMP\rclone_inst" -Filter "rclone.exe" -Recurse | Select-Object -First 1).FullName
+
+          $rcloneConfigDir = "$env:USERPROFILE\.config\rclone"
+          New-Item -ItemType Directory -Path $rcloneConfigDir -Force | Out-Null
+          $bytes = [Convert]::FromBase64String("${{ secrets.RCLONE_REMOTE_CONFIG_B64 }}")
+          [IO.File]::WriteAllBytes("$rcloneConfigDir\rclone.conf", $bytes)
+
+          $versionFile = "Remet Install\Version_Include_var.wxi"
+          $versionContent = if (Test-Path $versionFile) { Get-Content $versionFile -Raw } else { "" }
+          if ($versionContent -match '<\?define\s+version=[''"]?([^''"\s]+)[''"]?\s*\?>') {
+            $tagName = "v$($matches[1])"
+          } else {
+            $tagName = "latest"
+          }
+          $safeBranch = $env:TARGET_BRANCH -replace '[^a-zA-Z0-9._-]', '-'
+          $shaShort = (git rev-parse --short=7 HEAD).Trim()
+          $folderName = "${tagName}_premerge_${safeBranch}_${shaShort}"
+
+          $destPath = "gdrive:Remet/Business XAI-MEDICA/Distributive/$folderName/installer"
+          Write-Host "Uploading pre-merge installer to $destPath via rclone"
+          & $rcloneExe copy "OutPut/remet/Inst/release" "$destPath" --progress --checksum
+          $rc = $LASTEXITCODE
+          Remove-Item "$rcloneConfigDir\rclone.conf" -Force -ErrorAction SilentlyContinue
+          if ($rc -ne 0) { exit $rc }
+
+      - name: Post Final Commit Status
+        if: always() && env.TARGET_SHA != ''
+        shell: pwsh
+        env:
+          PRIVATE_TOKEN: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          JOB_STATUS: ${{ job.status }}
+        run: |
+          $state = if ($env:JOB_STATUS -eq 'success') { 'success' } else { 'failure' }
+          $desc = if ($state -eq 'success') {
+            "Release Win32/x64 & Installers built and uploaded to GDrive (pre-merge)"
+          } else {
+            "Release or Installer build/GDrive upload failed (see public runner log)"
+          }
+          $headers = @{
+            Authorization = "Bearer $env:PRIVATE_TOKEN"
+            Accept = "application/vnd.github.v3+json"
+          }
+          $body = @{
+            state = $state
+            target_url = "https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+            description = $desc
+            context = $env:STATUS_CONTEXT
+          } | ConvertTo-Json
+          try {
+            Invoke-RestMethod -Method Post -Uri "https://api.github.com/repos/$env:PRIVATE_REPO/statuses/$env:TARGET_SHA" -Headers $headers -Body $body -ContentType "application/json" | Out-Null
+            Write-Host "Posted '$state' status to $env:PRIVATE_REPO @ $env:TARGET_SHA"
+          } catch {
+            Write-Warning "Could not post final commit status: $_"
+          }
+
+      - name: Clean Runner Workspace
+        if: always()
+        shell: pwsh
+        run: |
+          Remove-Item -Recurse -Force OutPut, tmpProj, * -ErrorAction SilentlyContinue || $true
