@@ -60,7 +60,7 @@ jobs:
 
           if [ "${{ inputs.sync_docs }}" = "true" ] && [ -d "_private_remet/docs" ]; then
             mkdir -p docs
-            for f in index.html remet-pipeline-cockpit.html guide.html manifest.webmanifest sw.js; do
+            for f in index.html app.css app.js icon.svg remet-pipeline-cockpit.html guide.html manifest.webmanifest sw.js; do
               if [ ! -f "_private_remet/docs/$f" ]; then
                 echo "ERROR: Required PWA file docs/$f not found in private repo"
                 exit 1

@@ -56,7 +56,7 @@ jobs:
             "https://x-access-token:${PRIVATE_TOKEN}@github.com/XAI-Medica/Remet.git" _private_src
           if [ -d "_private_src/docs" ]; then
             mkdir -p docs
-            for f in index.html remet-pipeline-cockpit.html guide.html manifest.webmanifest sw.js; do
+            for f in index.html app.css app.js icon.svg remet-pipeline-cockpit.html guide.html manifest.webmanifest sw.js; do
               if [ ! -f "_private_src/docs/$f" ]; then
                 echo "ERROR: Required PWA file docs/$f not found in XAI-Medica/Remet@$PRIVATE_BRANCH"
                 exit 1

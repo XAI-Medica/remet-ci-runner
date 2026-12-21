@@ -2,14 +2,276 @@
 <html lang="uk">
 <head>
   <meta charset="utf-8" />
-  <meta http-equiv="refresh" content="0; url=./remet-pipeline-cockpit.html" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="theme-color" content="#0f172a" />
+  <link rel="icon" href="./icon.svg" type="image/svg+xml" />
+  <link rel="manifest" href="./manifest.webmanifest" />
+  <link rel="stylesheet" href="./app.css" />
   <title>Remet Pipeline Cockpit</title>
 </head>
-<body style="background:#0f172a;color:#e2e8f0;font-family:sans-serif;padding:24px;">
-  <p>Перехід до <a href="./remet-pipeline-cockpit.html" style="color:#38bdf8;">Remet Pipeline Cockpit</a>...</p>
-  <script>
-    window.location.replace('./remet-pipeline-cockpit.html' + window.location.search + window.location.hash);
-  </script>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <img src="./icon.svg" alt="Remet CI" />
+      <h1>Remet Pipeline Cockpit</h1>
+      <span id="modeBadge" class="badge warn">Demo / Dry-run</span>
+      <span id="runnerBadge" class="badge">runner: public</span>
+      <span id="activeBranchBadge" class="badge">branch: master</span>
+      <span id="livePollBadge" class="badge ok hidden">● Live CI</span>
+    </div>
+    <div class="topbar-actions">
+      <a href="./guide.html" target="_blank" rel="noopener" class="btn secondary" style="padding:5px 10px; font-size:0.82rem;">📖 Інструкція</a>
+      <label style="margin:0; display:flex; align-items:center; gap:6px; font-size:0.82rem; color:var(--text); cursor:pointer;">
+        <input type="checkbox" id="liveToggle" style="width:auto" /> Live GitHub API
+      </label>
+    </div>
+  </header>
+
+  <div class="app-shell">
+    <aside class="sidebar">
+      <button class="nav-item active" data-tab="pack" id="step-pack">1. Pack (NotebookLM)</button>
+      <button class="nav-item" data-tab="gate" id="step-gate">2. Cloud Patch (Share)</button>
+      <button class="nav-item" data-tab="build" id="step-build">3. Build &amp; QA</button>
+      <button class="nav-item" data-tab="refactor">4. PR / Git</button>
+      <button class="nav-item" data-tab="settings" id="step-runs">5. GitHub &amp; History</button>
+    </aside>
+
+    <main class="main-content">
+      <datalist id="repoBranchesList"></datalist>
+
+      <!-- TAB 1: PACK -->
+      <section id="tab-pack" class="tab-section">
+        <div class="panel">
+          <h2>Упакування кодової бази (Public Runner &rarr; pack-to-gdrive.yml)</h2>
+          <p class="hint">Запускає існуючий <code>pack-to-gdrive.yml</code> на <code>XAI-Medica/remet-ci-runner</code> з in-place оновленням на приватному Google Drive (збереження <code>fileId</code> для NotebookLM).</p>
+          <div class="grid" style="margin-top:12px">
+            <div>
+              <label for="packMode">Mode</label>
+              <select id="packMode">
+                <option value="delta" selected>delta (00_LIVE_CHANGES)</option>
+                <option value="full">full (повний base-пак)</option>
+                <option value="both">both (delta + full)</option>
+              </select>
+            </div>
+            <div>
+              <label for="packBaseRef">Base ref (для delta diff)</label>
+              <input id="packBaseRef" value="master" list="repoBranchesList" />
+            </div>
+            <div>
+              <label for="packGdriveFolderId">Google Drive Folder ID (опціонально)</label>
+              <input id="packGdriveFolderId" placeholder="порожньо = vars.NOTEBOOKLM_GDRIVE_FOLDER_ID" />
+            </div>
+          </div>
+          <div class="row">
+            <button class="btn" id="btnRunPack">Запустити pack-to-gdrive.yml (Public)</button>
+            <button class="btn secondary" id="btnCopyPackCli">Копіювати gh CLI</button>
+          </div>
+          <pre class="code" id="packOutput"></pre>
+        </div>
+      </section>
+
+      <!-- TAB 2: CLOUD PATCH -->
+      <section id="tab-gate" class="tab-section hidden">
+        <div class="panel">
+          <h2>Застосування патча (Verify-then-Push)</h2>
+          <p class="hint">Встановіть Cockpit як PWA («Додати на головний екран») і передавайте <code>.py</code> / <code>.patch</code> через <strong>«Поділитися»</strong> або оберіть файл.</p>
+
+          <div class="row">
+            <label class="file-btn">
+              📂 Вибрати .py / .patch файл
+              <input type="file" id="patchFileInput" accept=".py,.patch,.diff,.txt" class="hidden" />
+            </label>
+            <button class="btn secondary" id="btnPasteClipboard">📋 Вставити з буфера</button>
+            <button class="btn secondary" id="btnSanitizePatch">🧹 Очистити мобільні символи</button>
+            <span id="patchEncBadge" class="badge">Очікує патч</span>
+          </div>
+
+          <div class="grid" style="margin-top:12px">
+            <div>
+              <label for="patchBranch">Робоча гілка у XAI-Medica/Remet (master/main заблоковані)</label>
+              <div style="display:flex; gap:6px">
+                <input id="patchBranch" value="fix/cp-work" list="repoBranchesList" />
+                <button class="btn secondary" id="btnNewSafeBranch" type="button" style="white-space:nowrap; padding:8px 10px">✨ Нова</button>
+              </div>
+            </div>
+            <div>
+              <label for="patchBaseBranch">Базова гілка (якщо робочої ще немає)</label>
+              <input id="patchBaseBranch" value="master" list="repoBranchesList" />
+            </div>
+            <div>
+              <label for="patchType">Формат патча</label>
+              <select id="patchType">
+                <option value="auto" selected>auto (.py або .diff)</option>
+                <option value="python">python (--repo .)</option>
+                <option value="diff">unified diff (git apply)</option>
+              </select>
+            </div>
+            <div>
+              <label for="patchBuildCfg">Перевірка ДО пушу у робочу гілку</label>
+              <select id="patchBuildCfg">
+                <option value="Debug_Remet" selected>Debug_Remet (збірка + C++/Py тести)</option>
+                <option value="Release_Remet">Release_Remet (збірка + Py тести)</option>
+                <option value="none">Лише Encoding Gate (без збірки)</option>
+              </select>
+            </div>
+            <div>
+              <label for="patchBuildPlat">Платформа</label>
+              <select id="patchBuildPlat">
+                <option value="Win32" selected>Win32</option>
+                <option value="x64">x64</option>
+                <option value="both">both (Win32 + x64)</option>
+              </select>
+            </div>
+            <div>
+              <label for="patchAutoSync">Після успіху оновити NotebookLM (delta)</label>
+              <select id="patchAutoSync">
+                <option value="true" selected>true (pack-to-gdrive delta)</option>
+                <option value="false">false</option>
+              </select>
+            </div>
+          </div>
+
+          <p class="hint">🔒 <strong>Безпечний режим:</strong> патч тестується у тимчасовій <code>ci/stage-*</code> і пушиться в робочу гілку <strong>лише при успіху</strong>. При помилці звіт іде в <code>gdrive:ci-private-logs/LATEST_FEEDBACK.md</code>.</p>
+
+          <div style="margin-top:10px">
+            <label for="patchCommitMsg">Повідомлення коміту</label>
+            <input id="patchCommitMsg" value="fix(ci): apply verified patch from Remet Pipeline Cockpit" />
+          </div>
+          <div style="margin-top:10px">
+            <label for="patchContent">Вміст патча</label>
+            <textarea id="patchContent" placeholder="Поділіться .py файлом зі Студії в Remet Cockpit або оберіть файл кнопкою вище..."></textarea>
+          </div>
+          <div class="row">
+            <button class="btn ok" id="btnApplyCloudPatch">🚀 Застосувати у гілку + Запустити CI (Public)</button>
+          </div>
+          <pre class="code" id="patchOutput"></pre>
+        </div>
+      </section>
+
+      <!-- TAB 3: BUILD & QA -->
+      <section id="tab-build" class="tab-section hidden">
+        <div class="panel">
+          <h2>Збірка та тести на Public Runner (build-and-test.yml)</h2>
+          <div class="grid">
+            <div>
+              <label for="buildSolution">Solution</label>
+              <select id="buildSolution">
+                <option value="Remet19.sln" selected>Remet19.sln</option>
+                <option value="Install.sln">Install.sln</option>
+              </select>
+            </div>
+            <div>
+              <label for="buildPlatform">Platform</label>
+              <select id="buildPlatform">
+                <option value="Win32" selected>Win32</option>
+                <option value="x64">x64</option>
+              </select>
+            </div>
+            <div>
+              <label for="buildConfig">Configuration</label>
+              <select id="buildConfig">
+                <option value="Debug_Remet" selected>Debug_Remet</option>
+                <option value="Release_Remet">Release_Remet</option>
+                <option value="Installer_Release">Installer_Release</option>
+              </select>
+            </div>
+            <div>
+              <label for="buildCppTests">C++ unit tests (Debug_Remet)</label>
+              <select id="buildCppTests">
+                <option value="true" selected>true</option>
+                <option value="false">false</option>
+              </select>
+            </div>
+          </div>
+          <div class="row">
+            <button class="btn" id="btnRunBuild">Запустити build-and-test.yml (Public)</button>
+            <button class="btn secondary" id="btnRunQaPkg">Зібрати QA-пакет (build-qa-package.yml)</button>
+            <button class="btn secondary" id="btnCopyBuildCli">Копіювати gh CLI</button>
+          </div>
+          <pre class="code" id="buildOutput"></pre>
+        </div>
+      </section>
+
+      <!-- TAB 4: PR / GIT -->
+      <section id="tab-refactor" class="tab-section hidden">
+        <div class="panel">
+          <h2>Створення Pull Request (з гілки патчів у master)</h2>
+          <div class="grid">
+            <div>
+              <label for="prBranch">Гілка змін (head)</label>
+              <input id="prBranch" value="fix/cp-work" list="repoBranchesList" />
+            </div>
+            <div>
+              <label for="prTitle">Заголовок PR</label>
+              <input id="prTitle" value="fix(qa): apply verified patches" />
+            </div>
+          </div>
+          <div style="margin-top:10px">
+            <label for="prBody">Опис PR</label>
+            <textarea id="prBody">- Застосовано через Public Runner
+- Пройдено check_encodings.py та run_unit_tests.py</textarea>
+          </div>
+          <div class="row">
+            <button class="btn ok" id="btnCreatePrApi">Створити PR через GitHub API</button>
+            <button class="btn secondary" id="btnGenPrCmd">Згенерувати gh CLI</button>
+          </div>
+          <pre class="code" id="prOutput"></pre>
+        </div>
+      </section>
+
+      <!-- TAB 5: SETTINGS & HISTORY -->
+      <section id="tab-settings" class="tab-section hidden">
+        <div class="panel">
+          <h2>Налаштування репозиторіїв</h2>
+          <div class="grid">
+            <div>
+              <label for="ghRepo">Private Code Repo</label>
+              <input id="ghRepo" value="XAI-Medica/Remet" />
+            </div>
+            <div>
+              <label for="ghRef">Default Code Branch</label>
+              <input id="ghRef" value="master" list="repoBranchesList" />
+            </div>
+            <div>
+              <label for="ghRunnerRepo">Public CI Runner Repo</label>
+              <input id="ghRunnerRepo" value="XAI-Medica/remet-ci-runner" />
+            </div>
+            <div>
+              <label for="ghRunnerRef">Public Runner Branch</label>
+              <input id="ghRunnerRef" value="main" />
+            </div>
+          </div>
+          <div style="margin-top:10px">
+            <label for="ghToken">GitHub PAT (Private Repo + Public Runner)</label>
+            <input id="ghToken" type="password" placeholder="ghp_... або github_pat_..." />
+          </div>
+          <div class="row">
+            <button class="btn" id="btnSaveSettings">Зберегти налаштування</button>
+            <button class="btn secondary" id="btnRefreshRuns">Оновити статуси Public Runner</button>
+            <button class="btn secondary" id="btnShareLastRun">📤 Поділитися останнім статусом</button>
+          </div>
+        </div>
+
+        <div class="panel">
+          <h2>Останні запуски Public CI Runner</h2>
+          <ul class="log-list" id="runsList">
+            <li><span>Натисніть «Оновити статуси Public Runner».</span></li>
+          </ul>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <div class="toast-container" id="toastContainer"></div>
+
+  <nav class="mobile-nav">
+    <button class="active" data-tab="pack">Pack</button>
+    <button data-tab="gate">Patch</button>
+    <button data-tab="build">Build</button>
+    <button data-tab="refactor">PR</button>
+    <button data-tab="settings">Runs</button>
+  </nav>
+
+  <script src="./app.js" defer></script>
 </body>
 </html>
