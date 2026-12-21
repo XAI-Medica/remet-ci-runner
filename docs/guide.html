@@ -1,0 +1,395 @@
+<!doctype html>
+<html lang="uk">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="theme-color" content="#0f172a" />
+  <title>Remet Pipeline Cockpit — Докладна інструкція</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --panel: #1e293b;
+      --panel-2: #0b1220;
+      --text: #e2e8f0;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --ok: #22c55e;
+      --warn: #f59e0b;
+      --err: #ef4444;
+      --border: #334155;
+      --radius: 12px;
+    }
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.6;
+    }
+    a { color: var(--accent); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    header {
+      position: sticky;
+      top: 0;
+      z-index: 30;
+      background: rgba(15, 23, 42, 0.95);
+      backdrop-filter: blur(8px);
+      border-bottom: 1px solid var(--border);
+      padding: 12px 20px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    header h1 { margin: 0; font-size: 1.1rem; }
+    .nav-links { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; font-size: 0.85rem; }
+    .btn-link {
+      background: var(--accent);
+      color: #0f172a;
+      padding: 6px 12px;
+      border-radius: 8px;
+      font-weight: 600;
+      text-decoration: none !important;
+    }
+    .container { max-width: 1040px; margin: 0 auto; padding: 20px 16px 60px; }
+    .toc {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 14px 18px;
+      margin-bottom: 20px;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px 18px;
+      font-size: 0.88rem;
+    }
+    section.card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 20px 22px;
+      margin-bottom: 18px;
+    }
+    section.card h2 {
+      margin-top: 0;
+      font-size: 1.2rem;
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 8px;
+    }
+    section.card h3 { font-size: 1.02rem; color: var(--accent); margin-bottom: 6px; }
+    .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 14px; }
+    .box {
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 14px;
+    }
+    .badge {
+      display: inline-block;
+      font-size: 0.75rem;
+      padding: 2px 8px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      color: var(--muted);
+      margin-right: 6px;
+    }
+    .badge.ok { border-color: var(--ok); color: var(--ok); }
+    .badge.warn { border-color: var(--warn); color: var(--warn); }
+    .badge.err { border-color: var(--err); color: var(--err); }
+    pre {
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 12px;
+      overflow-x: auto;
+      font-size: 0.84rem;
+      line-height: 1.45;
+    }
+    code {
+      background: rgba(56, 189, 248, 0.12);
+      color: #bae6fd;
+      padding: 1px 5px;
+      border-radius: 4px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.88em;
+    }
+    pre code { background: none; color: inherit; padding: 0; }
+    .svg-wrap {
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px;
+      margin: 14px 0;
+      overflow-x: auto;
+    }
+    .callout {
+      border-left: 4px solid var(--accent);
+      background: rgba(56, 189, 248, 0.08);
+      padding: 10px 14px;
+      border-radius: 0 8px 8px 0;
+      margin: 12px 0;
+      font-size: 0.92rem;
+    }
+    .callout.ok { border-left-color: var(--ok); background: rgba(34, 197, 94, 0.08); }
+    .callout.warn { border-left-color: var(--warn); background: rgba(245, 158, 11, 0.08); }
+    ol, ul { padding-left: 20px; }
+    li { margin-bottom: 6px; }
+    table { width: 100%; border-collapse: collapse; font-size: 0.88rem; margin-top: 10px; }
+    th, td { border: 1px solid var(--border); padding: 8px 10px; text-align: left; }
+    th { background: var(--panel-2); color: var(--accent); }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>📖 Remet Pipeline Cockpit — Інструкція користувача</h1>
+    <div class="nav-links">
+      <a href="#why">Призначення</a>
+      <a href="#cycle">6-кроковий цикл</a>
+      <a href="#setup">Перший запуск</a>
+      <a href="#tabs">Вкладки</a>
+      <a href="#examples">Приклади</a>
+      <a href="#security">Безпека</a>
+      <a class="btn-link" href="./remet-pipeline-cockpit.html">🚀 Відкрити Cockpit</a>
+    </div>
+  </header>
+
+  <div class="container">
+    <div class="toc">
+      <strong>Швидкий перехід:</strong>
+      <a href="#why">1. Для чого цей інструмент</a>
+      <a href="#cycle">2. Як працює 6-кроковий цикл (схема)</a>
+      <a href="#setup">3. Первинне підключення (ПК і телефон)</a>
+      <a href="#tabs">4. Огляд усіх вкладок Cockpit</a>
+      <a href="#examples">5. Практичні приклади</a>
+      <a href="#security">6. Безпека та приватність</a>
+    </div>
+
+    <!-- 1. WHY -->
+    <section class="card" id="why">
+      <h2>1. Для чого створений Remet Pipeline Cockpit</h2>
+      <p>
+        <strong>Remet Pipeline Cockpit</strong> — це веб- та мобільний пульт керування розробкою <strong>Remet / Medic@XAI</strong>, який дозволяє вносити правки в код зі смартфона або ПК без локального Visual Studio, без копіпасту та без витрати платних хвилин приватного репозиторію.
+      </p>
+      <div class="grid-2">
+        <div class="box">
+          <h3>⚡ Основні можливості</h3>
+          <ul>
+            <li>Прийом <code>.py</code> / <code>.diff</code> патчів із NotebookLM / Studio через системне меню <strong>«Поділитися»</strong> (PWA) або вибір файлу.</li>
+            <li>Автоматична перевірка кодувань (<strong>UTF-8 без BOM</strong> для <code>.cpp/.h/.py</code>, <strong>UTF-16 LE</strong> для <code>.rc</code>).</li>
+            <li>Повна збірка <code>Remet19.sln</code> (за замовчуванням <strong>Win32</strong>) + юніт-тести на безлімітному публічному раннері.</li>
+            <li><strong>Verify-then-Push:</strong> робоча гілка не змінюється, доки патч не пройде компіляцію та тести.</li>
+          </ul>
+        </div>
+        <div class="box">
+          <h3>🔗 Корисні посилання</h3>
+          <ul>
+            <li><a href="./remet-pipeline-cockpit.html">Відкрити Remet Pipeline Cockpit</a></li>
+            <li><a href="https://github.com/XAI-Medica/remet-ci-runner/actions" target="_blank" rel="noopener">Логи запусків Public Runner (GitHub Actions)</a></li>
+            <li><a href="https://github.com/XAI-Medica/Remet" target="_blank" rel="noopener">Приватний репозиторій коду (XAI-Medica/Remet)</a></li>
+          </ul>
+        </div>
+      </div>
+    </section>
+
+    <!-- 2. CYCLE -->
+    <section class="card" id="cycle">
+      <h2>2. Як працює 6-кроковий цикл розробки (Verify-then-Push)</h2>
+      <p>Пайплайн спроєктований так, щоб ви могли ітеративно працювати з NotebookLM / Studio і <strong>ніколи не зламати робочу гілку</strong>.</p>
+
+      <div class="svg-wrap">
+        <svg viewBox="0 0 960 270" width="100%" height="auto" xmlns="http://www.w3.org/2000/svg" style="font-family: sans-serif;">
+          <defs>
+            <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="#38bdf8" />
+            </marker>
+            <marker id="arrow-ok" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="#22c55e" />
+            </marker>
+            <marker id="arrow-err" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="#ef4444" />
+            </marker>
+          </defs>
+
+          <!-- Step 1 -->
+          <rect x="15" y="30" width="165" height="76" rx="10" fill="#1e293b" stroke="#38bdf8" stroke-width="1.5"/>
+          <text x="97" y="56" fill="#38bdf8" font-size="13" font-weight="bold" text-anchor="middle">1. Завдання в AI</text>
+          <text x="97" y="75" fill="#e2e8f0" font-size="11" text-anchor="middle">NotebookLM / Studio</text>
+          <text x="97" y="92" fill="#94a3b8" font-size="10" text-anchor="middle">формує задачу</text>
+
+          <!-- Step 2 -->
+          <rect x="210" y="30" width="165" height="76" rx="10" fill="#1e293b" stroke="#38bdf8" stroke-width="1.5"/>
+          <text x="292" y="56" fill="#38bdf8" font-size="13" font-weight="bold" text-anchor="middle">2. Отримання .py</text>
+          <text x="292" y="75" fill="#e2e8f0" font-size="11" text-anchor="middle">Скрипт або .diff</text>
+          <text x="292" y="92" fill="#94a3b8" font-size="10" text-anchor="middle">Поділитися в Cockpit</text>
+
+          <!-- Step 3 -->
+          <rect x="405" y="30" width="175" height="76" rx="10" fill="#1e293b" stroke="#f59e0b" stroke-width="1.5"/>
+          <text x="492" y="56" fill="#f59e0b" font-size="13" font-weight="bold" text-anchor="middle">3. Staging (ізоляція)</text>
+          <text x="492" y="75" fill="#e2e8f0" font-size="11" text-anchor="middle">Тимчасова ci/stage-*</text>
+          <text x="492" y="92" fill="#94a3b8" font-size="10" text-anchor="middle">Робоча гілка чиста!</text>
+
+          <!-- Step 4 -->
+          <rect x="610" y="30" width="190" height="76" rx="10" fill="#1e293b" stroke="#38bdf8" stroke-width="1.5"/>
+          <text x="705" y="56" fill="#38bdf8" font-size="13" font-weight="bold" text-anchor="middle">4. Перевірка на CI</text>
+          <text x="705" y="75" fill="#e2e8f0" font-size="11" text-anchor="middle">Encoding + MSBuild (Win32)</text>
+          <text x="705" y="92" fill="#94a3b8" font-size="10" text-anchor="middle">+ Alpha_Sdk + Unit Tests</text>
+
+          <!-- Arrows 1->2->3->4 -->
+          <line x1="180" y1="68" x2="208" y2="68" stroke="#38bdf8" stroke-width="2" marker-end="url(#arrow)"/>
+          <line x1="375" y1="68" x2="403" y2="68" stroke="#38bdf8" stroke-width="2" marker-end="url(#arrow)"/>
+          <line x1="580" y1="68" x2="608" y2="68" stroke="#38bdf8" stroke-width="2" marker-end="url(#arrow)"/>
+
+          <!-- Step 5 (FAIL) -->
+          <rect x="330" y="165" width="270" height="82" rx="10" fill="#1e293b" stroke="#ef4444" stroke-width="1.5"/>
+          <text x="465" y="190" fill="#ef4444" font-size="13" font-weight="bold" text-anchor="middle">5. Помилка -&gt; Відкат автоматичний</text>
+          <text x="465" y="210" fill="#e2e8f0" font-size="11" text-anchor="middle">Робоча гілка НЕ змінена, stage видалено</text>
+          <text x="465" y="229" fill="#94a3b8" font-size="10" text-anchor="middle">LATEST_FEEDBACK.md -&gt; Google Drive -&gt; Крок 1</text>
+
+          <!-- Step 6 (PASS) -->
+          <rect x="665" y="165" width="275" height="82" rx="10" fill="#1e293b" stroke="#22c55e" stroke-width="1.5"/>
+          <text x="802" y="190" fill="#22c55e" font-size="13" font-weight="bold" text-anchor="middle">6. Успіх -&gt; Push у робочу гілку</text>
+          <text x="802" y="210" fill="#e2e8f0" font-size="11" text-anchor="middle">1 чистий коміт у fix/* + видалення stage</text>
+          <text x="802" y="229" fill="#94a3b8" font-size="10" text-anchor="middle">Автозапуск pack-to-gdrive (delta) -&gt; Крок 1</text>
+
+          <!-- Branching arrows -->
+          <path d="M 670 106 L 670 135 L 465 135 L 465 163" fill="none" stroke="#ef4444" stroke-width="2" marker-end="url(#arrow-err)"/>
+          <text x="565" y="128" fill="#ef4444" font-size="11" font-weight="bold" text-anchor="middle">FAIL</text>
+
+          <path d="M 750 106 L 750 135 L 802 135 L 802 163" fill="none" stroke="#22c55e" stroke-width="2" marker-end="url(#arrow-ok)"/>
+          <text x="795" y="128" fill="#22c55e" font-size="11" font-weight="bold" text-anchor="middle">PASS</text>
+
+          <!-- Feedback loop arrow 5 -> 1 -->
+          <path d="M 330 206 L 97 206 L 97 109" fill="none" stroke="#ef4444" stroke-width="1.8" stroke-dasharray="5,4" marker-end="url(#arrow-err)"/>
+        </svg>
+      </div>
+
+      <ol>
+        <li><strong>Завдання в NotebookLM / Studio:</strong> формулюєте задачу на основі актуального паку коду.</li>
+        <li><strong>Отримання скрипту:</strong> AI видає <code>.py</code>-скрипт (або <code>.diff</code>).</li>
+        <li><strong>Ізольований staging:</strong> Cockpit кладе патч у тимчасову гілку <code>ci/stage-...</code> — ваша робоча гілка (<code>fix/...</code>) не чіпається.</li>
+        <li><strong>Повна перевірка на раннері:</strong> перевірка кодувань → локальний коміт → <code>Alpha_Sdk.zip</code> → <code>NuGet</code> → <code>MSBuild (Win32)</code> → юніт-тести.</li>
+        <li><strong>Якщо впало:</strong> робоча гілка лишається <strong>100% чистою</strong>, а на приватному Google Drive з'являється компактний файл <code>ci-private-logs/LATEST_FEEDBACK.md</code> з точними помилками для повернення в Крок 1.</li>
+        <li><strong>Якщо пройшло:</strong> перевірений коміт пушиться в робочу гілку <code>fix/...</code> і автоматично оновлюється дельта-пак для NotebookLM (<code>pack-to-gdrive</code>).</li>
+      </ol>
+    </section>
+
+    <!-- 3. SETUP -->
+    <section class="card" id="setup">
+      <h2>3. Первинне підключення (ПК і телефон)</h2>
+      <div class="grid-2">
+        <div class="box">
+          <h3>💻 На комп'ютері (для тесту й роботи)</h3>
+          <ol>
+            <li>Відкрийте <a href="./remet-pipeline-cockpit.html">Remet Pipeline Cockpit</a>.</li>
+            <li>Перейдіть на вкладку <strong>GitHub &amp; History</strong>.</li>
+            <li>Перевірте поля:
+              <ul>
+                <li>Private Code Repo: <code>XAI-Medica/Remet</code></li>
+                <li>Default Code Branch: <code>master</code> (або ваша гілка)</li>
+                <li>Public CI Runner Repo: <code>XAI-Medica/remet-ci-runner</code></li>
+              </ul>
+            </li>
+            <li>Вставте ваш <strong>GitHub PAT</strong> (з правами <code>Contents: Read &amp; Write</code> для <code>Remet</code> і <code>Actions: Read &amp; Write</code> для <code>remet-ci-runner</code>).</li>
+            <li>Увімкніть перемикач <strong>Live GitHub API</strong> у правому верхньому куті та натисніть <strong>Зберегти налаштування</strong>.</li>
+          </ol>
+        </div>
+        <div class="box">
+          <h3>📱 На смартфоні (PWA без копіпасту)</h3>
+          <ol>
+            <li>Відкрийте Cockpit у мобільному Chrome / Safari.</li>
+            <li>Натисніть меню браузера → <strong>«Додати на головний екран»</strong> (Install App).</li>
+            <li>Налаштуйте PAT на вкладці <strong>GitHub &amp; History</strong> (зберігається локально в браузері).</li>
+            <li>Коли завантажите <code>.py</code>-файл зі Studio, натисніть у телефоні <strong>Поділитися → Remet Cockpit</strong> — файл автоматично відкриється у вкладці <strong>2. Cloud Patch</strong>.</li>
+          </ol>
+        </div>
+      </div>
+      <div class="callout warn">
+        <strong>Безпека токена:</strong> GitHub PAT зберігається виключно у <code>localStorage</code> вашого браузера і нікуди не комітиться. У режимі <code>Demo / Dry-run</code> (без токена) Cockpit лише генерує команди <code>gh</code> без реальних змін.
+      </div>
+    </section>
+
+    <!-- 4. TABS -->
+    <section class="card" id="tabs">
+      <h2>4. Огляд усіх вкладок Cockpit</h2>
+      <table>
+        <thead>
+          <tr>
+            <th>Вкладка</th>
+            <th>Що запускає</th>
+            <th>Коли використовувати</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>1. Pack (NotebookLM)</strong></td>
+            <td><code>pack-to-gdrive.yml</code></td>
+            <td>Оновити базу знань NotebookLM на Google Drive (<code>delta</code> для поточних змін, <code>full</code> або <code>both</code>) зі збереженням <code>fileId</code>.</td>
+          </tr>
+          <tr>
+            <td><strong>2. Cloud Patch (Share)</strong></td>
+            <td><code>apply-patch-and-test.yml</code></td>
+            <td>Основний щоденний інструмент: завантаження <code>.py</code>/<code>.diff</code>, кнопка <strong>«✨ Нова»</strong> для безпечної гілки <code>fix/cp-...</code>, перевірка + збірка <code>Win32</code> + push лише при успіху.</td>
+          </tr>
+          <tr>
+            <td><strong>3. Build &amp; QA</strong></td>
+            <td><code>build-and-test.yml</code> / <code>build-qa-package.yml</code></td>
+            <td>Ручна збірка обраної конфігурації (<code>Debug_Remet</code>, <code>Release_Remet</code>) або збірка повного QA-пакета.</td>
+          </tr>
+          <tr>
+            <td><strong>PR / Git</strong></td>
+            <td>GitHub Pulls API</td>
+            <td>Коли всі правки в робочій гілці <code>fix/...</code> перевірені — створення Pull Request у <code>master</code> в один клік.</td>
+          </tr>
+          <tr>
+            <td><strong>GitHub &amp; History</strong></td>
+            <td>GitHub Actions API</td>
+            <td>Налаштування репозиторіїв/PAT, перегляд статусів останніх запусків Public Runner та кнопка «Поділитися останнім статусом».</td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
+
+    <!-- 5. EXAMPLES -->
+    <section class="card" id="examples">
+      <h2>5. Практичні приклади використання</h2>
+
+      <h3>Приклад А: Швидкий негативний тест (перевірка авто-відкату)</h3>
+      <p>Перевіряє, що при помилці робоча гілка не створюється, а фідбек потрапляє в <code>LATEST_FEEDBACK.md</code> на Google Drive:</p>
+      <ol>
+        <li>На вкладці <strong>2. Cloud Patch</strong> натисніть <strong>«✨ Нова»</strong> (створиться ім'я на кшталт <code>fix/cp-20261221-2215</code>).</li>
+        <li>У полі патча вставте:
+          <pre><code>import sys
+print("Simulated failure for feedback loop test")
+sys.exit(1)</code></pre>
+        </li>
+        <li>У полі перевірки оберіть <strong>Лише Encoding Gate (без збірки)</strong> і натисніть <strong>🚀 Застосувати у гілку + Запустити CI</strong>.</li>
+        <li>Результат: у <strong>Runs</strong> статус буде <code>failure</code>, гілка <code>fix/cp-...</code> <strong>не з'явиться</strong> в <code>Remet</code>, а в Google Drive у папці <code>ci-private-logs/LATEST_FEEDBACK.md</code> з'явиться звіт.</li>
+      </ol>
+
+      <h3>Приклад Б: Робочий патч зі збіркою Win32</h3>
+      <ol>
+        <li>Отримайте від Studio/NotebookLM <code>.py</code>-скрипт (наприклад, правка діалогу чи тесту) і передайте його в Cockpit.</li>
+        <li>Переконайтесь, що бейдж показує <span class="badge ok">UTF-8 OK</span> (якщо телефон вставив «розумні» лапки — натисніть <strong>🧹 Очистити мобільні символи</strong>).</li>
+        <li>Оберіть <code>Debug_Remet</code> та платформу <code>Win32</code> → натисніть <strong>🚀 Застосувати у гілку + Запустити CI</strong>.</li>
+        <li>Після <code>success</code> коміт з'явиться у вашій гілці <code>fix/cp-...</code>, а <code>pack-to-gdrive</code> оновить <code>00_LIVE_CHANGES</code> для наступної задачі.</li>
+      </ol>
+    </section>
+
+    <!-- 6. SECURITY -->
+    <section class="card" id="security">
+      <h2>6. Архітектура безпеки та приватності</h2>
+      <div class="callout ok">
+        <strong>Нуль витоків у публічний репозиторій:</strong>
+        <ul>
+          <li>У публічному <code>XAI-Medica/remet-ci-runner</code> зберігаються лише workflow-скрипти та 4 статичні PWA-файли Cockpit.</li>
+          <li>Жоден workflow <strong>не створює публічних GitHub Artifacts</strong> — усі логи MSBuild, звіти юніт-тестів, <code>LATEST_FEEDBACK.md</code> та зашифровані архіви завантажуються виключно на <strong>приватний Google Drive</strong> через <code>rclone</code>.</li>
+          <li>Прямий пуш у <code>master</code> або <code>main</code> заблоковано на рівні Cockpit і workflow.</li>
+        </ul>
+      </div>
+    </section>
+  </div>
+</body>
+</html>
