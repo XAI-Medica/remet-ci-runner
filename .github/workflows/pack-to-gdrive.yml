@@ -114,7 +114,7 @@ jobs:
           : > /tmp/rclone_live.log
           rm -f /tmp/tg_alert.txt
 
-          # 1. Consolidate base packs by module (<=780k chars) and upload as Google Docs
+          # 1. Consolidate base packs (<=920k chars) + 00_PACK_INDEX and upload as Google Docs
           if [ -d "/tmp/out_gdrive/base" ]; then
             rm -rf /tmp/out_gdrive/base_gdoc
             python3 - <<'PYEOF'
@@ -175,17 +175,17 @@ jobs:
                       module_to_packs[mod].append(pack_name)
 
           idx_lines = [
-              "# 00_PACK_INDEX ? ????????? ??????? ???? Remet",
+              "# 00_PACK_INDEX — Навігатор кодової бази Remet",
               "",
-              f"?????? ???????: {len(pack_contents)} (?? {MAX_CHARS:,} ???????? ? ???????).",
-              "????????? ?????? ??????? ????? (git diff ?? ??????? ?????) ??????????? ? ????????? 00_LIVE_CHANGES.",
+              f"Усього пакетів: {len(pack_contents)} (до {MAX_CHARS:,} символів у кожному).",
+              "Актуальні правки робочої гілки (git diff та змінені файли) знаходяться в документі 00_LIVE_CHANGES.",
               "",
-              "## ?? ?????? ?????? (?????? -> ??????)",
+              "## Де шукати модулі (Модуль -> Пакети)",
           ]
           for mod, packs in sorted(module_to_packs.items()):
               idx_lines.append(f"- {mod}: {', '.join(packs)}")
 
-          idx_lines.extend(["", "## ????? ??????? ??????"])
+          idx_lines.extend(["", "## Зміст кожного пакета"])
           for pack_name, length, sources in pack_contents:
               idx_lines.append(f"- {pack_name} ({length:,} chars): {', '.join(sources)}")
 
@@ -214,19 +214,19 @@ jobs:
 
           warnings = []
           if base_rc != 0:
-              warnings.append("??????? ????????? base/ ?? Google ????? ? ????????? ???? GitHub Actions.")
+              warnings.append("Помилка оновлення base/ на Google Диску — перевірте логи GitHub Actions.")
           if new_files:
               preview = ", ".join(new_files[:15]) + ("..." if len(new_files) > 15 else "")
-              warnings.append(f"? base/ ?'??????? ???? ????? ({len(new_files)}): {preview} ? ??????? ?? ? Gemini Notebook.")
+              warnings.append(f"У base/ з'явилися нові файли ({len(new_files)}): {preview} — додайте їх у Gemini Notebook.")
           if live_len >= 750_000:
-              warnings.append(f"?????? 00_LIVE_CHANGES ({live_len:,} ????????) ???????????? ?? ?????? Google Docs ? ???? ????????? ????? ? master ??? ??????? base/.")
+              warnings.append(f"Розмір 00_LIVE_CHANGES ({live_len:,} символів) наближається до ліміту Google Docs — пора змерджити гілку в master або оновити base/.")
 
           if warnings:
               Path("/tmp/tg_alert.txt").write_text("\n".join(f"- {w}" for w in warnings), encoding="utf-8")
               banner = (
                   "============================================================\n"
-                  "?? ????? (?????????????????):\n"
-                  + "\n".join(f"? {w}" for w in warnings)
+                  "⚠️ УВАГА (АВТОСИНХРОНІЗАЦІЯ):\n"
+                  + "\n".join(f"• {w}" for w in warnings)
                   + "\n============================================================\n\n"
               )
               for p in (live_md, live_txt):
@@ -274,15 +274,15 @@ jobs:
           run_url = f"{os.environ.get('GITHUB_SERVER_URL', 'https://github.com')}/{os.environ.get('GITHUB_REPOSITORY', '')}/actions/runs/{os.environ.get('GITHUB_RUN_ID', '')}"
 
           lines = [
-              f"?? Remet -> Gemini Notebook ({status.upper()})",
-              f"?????: {branch} | ?????: {mode}",
+              f"📦 Remet -> Gemini Notebook ({status.upper()})",
+              f"Гілка: {branch} | Режим: {mode}",
           ]
           alert_file = Path("/tmp/tg_alert.txt")
           if alert_file.exists():
               lines.append("")
               lines.append(alert_file.read_text(encoding="utf-8").strip())
           elif status != "success":
-              lines.append("? ???? ?? ??? ??? ??? ?????????/????????????.")
+              lines.append("• Збій до або під час пакування/завантаження.")
 
           errs = []
           for log_path in (Path("/tmp/rclone_base.log"), Path("/tmp/rclone_live.log")):
@@ -292,11 +292,11 @@ jobs:
                           errs.append(line.strip())
           if errs:
               lines.append("")
-              lines.append("??????? ???????:")
+              lines.append("Останні помилки:")
               lines.extend(errs[-5:])
 
           lines.append("")
-          lines.append(f"??????: {run_url}")
+          lines.append(f"Деталі: {run_url}")
           msg = "\n".join(lines)[:4000]
 
           req = urllib.request.Request(
