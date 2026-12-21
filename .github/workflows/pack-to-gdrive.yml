@@ -114,7 +114,7 @@ jobs:
           : > /tmp/rclone_live.log
           rm -f /tmp/tg_alert.txt
 
-          # 1. Consolidate base packs into safe .md files (<=1.2M chars AND <=150k whitespace words) + 00_PACK_INDEX.md
+          # 1. Consolidate base packs into lightweight .md files (<=450k chars AND <=80k word tokens) + 00_PACK_INDEX.md
           if [ -d "/tmp/out_gdrive/base" ]; then
             rm -rf /tmp/out_gdrive/base_md
             python3 - <<'PYEOF'
@@ -125,8 +125,9 @@ jobs:
           src_dir = Path("/tmp/out_gdrive/base")
           dst_dir = Path("/tmp/out_gdrive/base_md")
           dst_dir.mkdir(parents=True, exist_ok=True)
-          MAX_CHARS = 1_200_000
-          MAX_WORDS = 150_000
+          MAX_CHARS = 450_000
+          MAX_WORDS = 80_000
+          WORD_RE = re.compile(r"\w+")
 
           part_idx = 1
           buf = []
@@ -150,7 +151,7 @@ jobs:
           for f in sorted(src_dir.glob("*.md")):
               content = f.read_text(encoding="utf-8", errors="replace").replace("\x00", "")
               chunk = f"\n\n<!-- SOURCE: {f.stem} -->\n{content}"
-              chunk_words = len(chunk.split())
+              chunk_words = len(WORD_RE.findall(chunk))
               if len(chunk) <= MAX_CHARS and chunk_words <= MAX_WORDS:
                   if (cur_len + len(chunk) > MAX_CHARS or cur_words + chunk_words > MAX_WORDS) and buf:
                       part_idx, buf, cur_len, cur_words, current_sources = flush(
@@ -166,7 +167,7 @@ jobs:
                       part_idx, buf, current_sources, cur_len, cur_words
                   )
                   for line in chunk.splitlines(keepends=True):
-                      lw = len(line.split())
+                      lw = len(WORD_RE.findall(line))
                       if (cur_len + len(line) > MAX_CHARS or cur_words + lw > MAX_WORDS) and buf:
                           part_idx, buf, cur_len, cur_words, current_sources = flush(
                               part_idx, buf, current_sources, cur_len, cur_words
@@ -190,7 +191,7 @@ jobs:
           idx_lines = [
               "# 00_PACK_INDEX — Навігатор кодової бази Remet",
               "",
-              f"Усього пакетів: {len(pack_contents)} (до {MAX_CHARS:,} символів / {MAX_WORDS:,} слів у кожному .md).",
+              f"Усього пакетів: {len(pack_contents)} (до {MAX_CHARS:,} символів / {MAX_WORDS:,} токенів-слів у кожному .md).",
               "Актуальні правки робочої гілки (git diff та змінені файли) знаходяться в Google-документі 00_LIVE_CHANGES (автосинхронізується).",
               "",
               "## Де шукати модулі (Модуль -> Пакети)",
@@ -200,12 +201,12 @@ jobs:
 
           idx_lines.extend(["", "## Зміст кожного пакета"])
           for pack_name, length, words, sources in pack_contents:
-              idx_lines.append(f"- {pack_name} ({length:,} chars, {words:,} words): {', '.join(sources)}")
+              idx_lines.append(f"- {pack_name} ({length:,} chars, {words:,} tokens): {', '.join(sources)}")
 
           manifest = src_dir / "00_MANIFEST.md"
           if manifest.exists():
               m_text = manifest.read_text(encoding="utf-8", errors="replace").replace("\x00", "")
-              idx_lines.extend(["", "## 00_MANIFEST", m_text[:300_000]])
+              idx_lines.extend(["", "## 00_MANIFEST", m_text[:150_000]])
 
           (dst_dir / "00_PACK_INDEX.md").write_text("\n".join(idx_lines)[:MAX_CHARS], encoding="utf-8")
           PYEOF
