@@ -389,6 +389,33 @@ sys.exit(1)</code></pre>
           <li>Прямий пуш у <code>master</code> або <code>main</code> заблоковано на рівні Cockpit і workflow.</li>
         </ul>
       </div>
+
+      <h3>Куди саме на Google Drive потрапляють файли</h3>
+      <p>
+        Усі завантаження йдуть на ваш приватний Google Drive, підключений у секції <code>[gdrive]</code> секрету <code>RCLONE_REMOTE_CONFIG_B64</code> у налаштуваннях репозиторію <code>XAI-Medica/remet-ci-runner</code>:
+      </p>
+      <table>
+        <thead>
+          <tr>
+            <th>Що завантажується</th>
+            <th>Точний шлях на Google Drive</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>Останній компактний звіт для NotebookLM (Крок 5)</td>
+            <td><code>gdrive:ci-private-logs/LATEST_FEEDBACK.md</code></td>
+          </tr>
+          <tr>
+            <td>Повні логи збірки, тестів та <code>FEEDBACK_FOR_NOTEBOOK.md</code></td>
+            <td><code>gdrive:ci-private-logs/apply-patch-&lt;branch&gt;-&lt;cfg&gt;-&lt;plat&gt;-&lt;run&gt;/</code><br/><code>gdrive:ci-private-logs/remet-build-&lt;cfg&gt;-&lt;plat&gt;-&lt;run&gt;/</code></td>
+          </tr>
+          <tr>
+            <td>Пак для NotebookLM (<code>pack-to-gdrive.yml</code>)</td>
+            <td>У папку з ID <code>gdrive_folder_id</code> / <code>vars.NOTEBOOKLM_GDRIVE_FOLDER_ID</code> або в <code>gdrive:NotebookLM_Remet/</code></td>
+          </tr>
+        </tbody>
+      </table>
     </section>
   </div>
 </body>
