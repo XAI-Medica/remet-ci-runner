@@ -16,13 +16,13 @@ on:
           - Remet19.sln
           - Install.sln
       platform:
-        description: 'Platform (x64 or Win32)'
+        description: 'Platform (Win32 or x64)'
         required: true
-        default: 'x64'
+        default: 'Win32'
         type: choice
         options:
-          - x64
           - Win32
+          - x64
       configuration:
         description: 'Configuration'
         required: true

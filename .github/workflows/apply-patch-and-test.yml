@@ -41,13 +41,13 @@ on:
           - 'true'
           - 'false'
       platform:
-        description: 'Platform (x64, Win32, both)'
+        description: 'Platform (Win32, x64, both)'
         required: true
-        default: 'x64'
+        default: 'Win32'
         type: choice
         options:
-          - x64
           - Win32
+          - x64
           - both
       configuration:
         description: 'Configuration'
