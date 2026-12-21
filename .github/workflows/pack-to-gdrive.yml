@@ -99,6 +99,7 @@ jobs:
       - name: Upload In-Place to Google Drive (Preserves fileId for Auto-Sync)
         shell: bash
         run: |
+          set -o pipefail
           ROOT_FLAGS=()
           if [ -n "$GDRIVE_FOLDER_ID" ]; then
             DEST_ROOT="gdrive:"
@@ -107,42 +108,176 @@ jobs:
             DEST_ROOT="gdrive:NotebookLM_Remet"
           fi
 
-          # 1. Update live delta doc in-place (both .md and Google Doc format)
-          if [ -f "/tmp/out_gdrive/00_LIVE_CHANGES.md" ]; then
-            rclone copyto /tmp/out_gdrive/00_LIVE_CHANGES.md "${DEST_ROOT}/00_LIVE_CHANGES.md" "${ROOT_FLAGS[@]}" --verbose
-            RCLONE_DRIVE_EXPORT_FORMATS=txt rclone copy /tmp/out_gdrive/00_LIVE_CHANGES.txt "${DEST_ROOT}/" "${ROOT_FLAGS[@]}" --drive-import-formats txt --drive-export-formats txt --verbose
-          fi
+          BASE_RC=0
+          LIVE_RC=0
+          : > /tmp/rclone_base.log
+          : > /tmp/rclone_live.log
+          rm -f /tmp/tg_alert.txt
 
-          # 2. Update base packs in-place as Google Docs (split >850k chars so Google Docs API accepts them)
+          # 1. Consolidate base packs by module (<=780k chars) and upload as Google Docs
           if [ -d "/tmp/out_gdrive/base" ]; then
+            rm -rf /tmp/out_gdrive/base_gdoc
             python3 - <<'PYEOF'
+          import re
+          from collections import defaultdict
           from pathlib import Path
+
           src_dir = Path("/tmp/out_gdrive/base")
           dst_dir = Path("/tmp/out_gdrive/base_gdoc")
           dst_dir.mkdir(parents=True, exist_ok=True)
-          MAX_CHARS = 850_000
+          MAX_CHARS = 780_000
+
+          def get_group(stem: str) -> str:
+              if stem in ("00_MANIFEST", "00_SYMBOL_GRAPH"):
+                  return stem
+              m = re.match(r"^(\d{2}_(?:IO_EDF|RC_TPL|[A-Z0-9]+))", stem)
+              return m.group(1) if m else stem.split("_part")[0]
+
+          groups = defaultdict(list)
           for f in sorted(src_dir.glob("*.md")):
-              content = f.read_text(encoding="utf-8", errors="replace").replace("\x00", "")
-              if len(content) <= MAX_CHARS:
-                  (dst_dir / f"{f.stem}.txt").write_text(content, encoding="utf-8")
-              else:
-                  part_idx = 1
-                  buf = []
-                  cur_len = 0
-                  for line in content.splitlines(keepends=True):
-                      if cur_len + len(line) > MAX_CHARS and buf:
-                          (dst_dir / f"{f.stem}_p{part_idx}.txt").write_text("".join(buf), encoding="utf-8")
-                          part_idx += 1
-                          buf = []
-                          cur_len = 0
-                      buf.append(line)
-                      cur_len += len(line)
+              groups[get_group(f.stem)].append(f)
+
+          for group, files in sorted(groups.items()):
+              part_idx = 1
+              buf = []
+              cur_len = 0
+
+              def flush():
+                  nonlocal part_idx, buf, cur_len
                   if buf:
-                      (dst_dir / f"{f.stem}_p{part_idx}.txt").write_text("".join(buf), encoding="utf-8")
+                      (dst_dir / f"{group}_pack{part_idx:02d}.txt").write_text("".join(buf), encoding="utf-8")
+                      part_idx += 1
+                      buf = []
+                      cur_len = 0
+
+              for f in files:
+                  content = f.read_text(encoding="utf-8", errors="replace").replace("\x00", "")
+                  chunk = f"\n\n<!-- SOURCE: {f.stem} -->\n{content}"
+                  if len(chunk) <= MAX_CHARS:
+                      if cur_len + len(chunk) > MAX_CHARS and buf:
+                          flush()
+                      buf.append(chunk.lstrip("\n") if not buf else chunk)
+                      cur_len += len(buf[-1])
+                  else:
+                      flush()
+                      for line in chunk.splitlines(keepends=True):
+                          if cur_len + len(line) > MAX_CHARS and buf:
+                              flush()
+                          buf.append(line)
+                          cur_len += len(line)
+              flush()
           PYEOF
-            RCLONE_DRIVE_EXPORT_FORMATS=txt rclone copy /tmp/out_gdrive/base_gdoc "${DEST_ROOT}/base" "${ROOT_FLAGS[@]}" --drive-import-formats txt --drive-export-formats txt --transfers 2 --checkers 4 --tpslimit 4 --retries 1 --verbose
+            RCLONE_DRIVE_EXPORT_FORMATS=txt rclone copy /tmp/out_gdrive/base_gdoc "${DEST_ROOT}/base" "${ROOT_FLAGS[@]}" --drive-import-formats txt --drive-export-formats txt --transfers 2 --checkers 4 --tpslimit 4 --retries 1 --verbose 2>&1 | tee /tmp/rclone_base.log || BASE_RC=$?
           fi
 
+          # 2. Check alerts & prepend warning banner to 00_LIVE_CHANGES if needed
+          python3 - <<PYEOF
+          import re
+          from pathlib import Path
+
+          base_rc = ${BASE_RC}
+          base_log = Path("/tmp/rclone_base.log").read_text(encoding="utf-8", errors="replace")
+          new_files = re.findall(r"INFO\s+:\s+([^:\n]+)\.txt: Copied \(new\)", base_log)
+
+          live_txt = Path("/tmp/out_gdrive/00_LIVE_CHANGES.txt")
+          live_md = Path("/tmp/out_gdrive/00_LIVE_CHANGES.md")
+          live_len = len(live_txt.read_text(encoding="utf-8", errors="replace")) if live_txt.exists() else 0
+
+          warnings = []
+          if base_rc != 0:
+              warnings.append("??????? ????????? base/ ?? Google ????? ? ????????? ???? GitHub Actions.")
+          if new_files:
+              preview = ", ".join(new_files[:15]) + ("..." if len(new_files) > 15 else "")
+              warnings.append(f"? base/ ?'??????? ???? ????? ({len(new_files)}): {preview} ? ??????? ?? ? Gemini Notebook.")
+          if live_len >= 750_000:
+              warnings.append(f"?????? 00_LIVE_CHANGES ({live_len:,} ????????) ???????????? ?? ?????? Google Docs ? ???? ????????? ????? ? master ??? ??????? base/.")
+
+          if warnings:
+              Path("/tmp/tg_alert.txt").write_text("\n".join(f"- {w}" for w in warnings), encoding="utf-8")
+              banner = (
+                  "============================================================\n"
+                  "?? ????? (?????????????????):\n"
+                  + "\n".join(f"? {w}" for w in warnings)
+                  + "\n============================================================\n\n"
+              )
+              for p in (live_md, live_txt):
+                  if p.exists():
+                      p.write_text(banner + p.read_text(encoding="utf-8", errors="replace"), encoding="utf-8")
+          PYEOF
+
+          # 3. Upload 00_LIVE_CHANGES (with banner if any)
+          if [ -f "/tmp/out_gdrive/00_LIVE_CHANGES.md" ]; then
+            rclone copyto /tmp/out_gdrive/00_LIVE_CHANGES.md "${DEST_ROOT}/00_LIVE_CHANGES.md" "${ROOT_FLAGS[@]}" --verbose 2>&1 | tee -a /tmp/rclone_live.log || LIVE_RC=$?
+            RCLONE_DRIVE_EXPORT_FORMATS=txt rclone copy /tmp/out_gdrive/00_LIVE_CHANGES.txt "${DEST_ROOT}/" "${ROOT_FLAGS[@]}" --drive-import-formats txt --drive-export-formats txt --verbose 2>&1 | tee -a /tmp/rclone_live.log || LIVE_RC=$?
+          fi
+
+          if [ "$BASE_RC" -ne 0 ] || [ "$LIVE_RC" -ne 0 ]; then
+            exit 1
+          fi
+
+      - name: Notify Telegram (Errors, New Base Files, or Size Limit)
+        if: always()
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          JOB_STATUS: ${{ job.status }}
+        shell: bash
+        run: |
+          if [ -z "$TELEGRAM_BOT_TOKEN" ] || [ -z "$TELEGRAM_CHAT_ID" ]; then
+            echo "Telegram secrets not configured; skipping notification."
+            exit 0
+          fi
+          if [ "$JOB_STATUS" = "success" ] && [ ! -f /tmp/tg_alert.txt ]; then
+            echo "No errors or alerts to report."
+            exit 0
+          fi
+          python3 - <<'PYEOF'
+          import json
+          import os
+          import urllib.request
+          from pathlib import Path
+
+          token = os.environ["TELEGRAM_BOT_TOKEN"]
+          chat_id = os.environ["TELEGRAM_CHAT_ID"]
+          status = os.environ["JOB_STATUS"]
+          branch = os.environ.get("TARGET_BRANCH", "?")
+          mode = os.environ.get("PACK_MODE", "?")
+          run_url = f"{os.environ.get('GITHUB_SERVER_URL', 'https://github.com')}/{os.environ.get('GITHUB_REPOSITORY', '')}/actions/runs/{os.environ.get('GITHUB_RUN_ID', '')}"
+
+          lines = [
+              f"?? Remet -> Gemini Notebook ({status.upper()})",
+              f"?????: {branch} | ?????: {mode}",
+          ]
+          alert_file = Path("/tmp/tg_alert.txt")
+          if alert_file.exists():
+              lines.append("")
+              lines.append(alert_file.read_text(encoding="utf-8").strip())
+          elif status != "success":
+              lines.append("? ???? ?? ??? ??? ??? ?????????/????????????.")
+
+          errs = []
+          for log_path in (Path("/tmp/rclone_base.log"), Path("/tmp/rclone_live.log")):
+              if log_path.exists():
+                  for line in log_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                      if "ERROR :" in line or "Failed to copy" in line:
+                          errs.append(line.strip())
+          if errs:
+              lines.append("")
+              lines.append("??????? ???????:")
+              lines.extend(errs[-5:])
+
+          lines.append("")
+          lines.append(f"??????: {run_url}")
+          msg = "\n".join(lines)[:4000]
+
+          req = urllib.request.Request(
+              f"https://api.telegram.org/bot{token}/sendMessage",
+              data=json.dumps({"chat_id": chat_id, "text": msg}).encode("utf-8"),
+              headers={"Content-Type": "application/json"},
+          )
+          with urllib.request.urlopen(req, timeout=15) as resp:
+              print("Telegram sent:", resp.status)
+          PYEOF
       - name: Summary
         shell: bash
         run: |
