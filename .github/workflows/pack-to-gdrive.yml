@@ -76,16 +76,16 @@ jobs:
             --repo . \
             --base-ref "${{ env.BASE_REF }}" \
             --branch "${{ env.TARGET_BRANCH }}" \
-            --out-md ./out_gdrive/00_LIVE_CHANGES.md \
-            --out-txt ./out_gdrive/00_LIVE_CHANGES.txt
+            --out-md /tmp/out_gdrive/00_LIVE_CHANGES.md \
+            --out-txt /tmp/out_gdrive/00_LIVE_CHANGES.txt
 
       - name: Build Full Base Pack (In-Place Update)
         if: env.PACK_MODE == 'full' || env.PACK_MODE == 'both'
         shell: bash
         run: |
-          mkdir -p ./out_gdrive/base
+          mkdir -p /tmp/out_gdrive/base
           python3 pack_remet_for_notebooklm.py . \
-            -o ./out_gdrive/base \
+            -o /tmp/out_gdrive/base \
             --max-sources 280
 
       - name: Install & Configure rclone
@@ -108,20 +108,39 @@ jobs:
           fi
 
           # 1. Update live delta doc in-place (both .md and Google Doc format)
-          if [ -f "./out_gdrive/00_LIVE_CHANGES.md" ]; then
-            rclone copyto ./out_gdrive/00_LIVE_CHANGES.md "${DEST_ROOT}/00_LIVE_CHANGES.md" "${ROOT_FLAGS[@]}" --verbose
-            RCLONE_DRIVE_EXPORT_FORMATS=txt rclone copy ./out_gdrive/00_LIVE_CHANGES.txt "${DEST_ROOT}/" "${ROOT_FLAGS[@]}" --drive-import-formats txt --drive-export-formats txt --verbose
+          if [ -f "/tmp/out_gdrive/00_LIVE_CHANGES.md" ]; then
+            rclone copyto /tmp/out_gdrive/00_LIVE_CHANGES.md "${DEST_ROOT}/00_LIVE_CHANGES.md" "${ROOT_FLAGS[@]}" --verbose
+            RCLONE_DRIVE_EXPORT_FORMATS=txt rclone copy /tmp/out_gdrive/00_LIVE_CHANGES.txt "${DEST_ROOT}/" "${ROOT_FLAGS[@]}" --drive-import-formats txt --drive-export-formats txt --verbose
           fi
 
-          # 2. Update base packs in-place as Google Docs (copy WITHOUT delete so existing fileIds stay valid)
-          if [ -d "./out_gdrive/base" ]; then
-            mkdir -p ./out_gdrive/base_gdoc
-            for f in ./out_gdrive/base/*.md; do
-              [ -f "$f" ] || continue
-              base_name=$(basename "$f" .md)
-              cp "$f" "./out_gdrive/base_gdoc/${base_name}.txt"
-            done
-            RCLONE_DRIVE_EXPORT_FORMATS=txt rclone copy ./out_gdrive/base_gdoc "${DEST_ROOT}/base" "${ROOT_FLAGS[@]}" --drive-import-formats txt --drive-export-formats txt --transfers 2 --checkers 4 --tpslimit 4 --verbose
+          # 2. Update base packs in-place as Google Docs (split >850k chars so Google Docs API accepts them)
+          if [ -d "/tmp/out_gdrive/base" ]; then
+            python3 - <<'PYEOF'
+          from pathlib import Path
+          src_dir = Path("/tmp/out_gdrive/base")
+          dst_dir = Path("/tmp/out_gdrive/base_gdoc")
+          dst_dir.mkdir(parents=True, exist_ok=True)
+          MAX_CHARS = 850_000
+          for f in sorted(src_dir.glob("*.md")):
+              content = f.read_text(encoding="utf-8", errors="replace").replace("\x00", "")
+              if len(content) <= MAX_CHARS:
+                  (dst_dir / f"{f.stem}.txt").write_text(content, encoding="utf-8")
+              else:
+                  part_idx = 1
+                  buf = []
+                  cur_len = 0
+                  for line in content.splitlines(keepends=True):
+                      if cur_len + len(line) > MAX_CHARS and buf:
+                          (dst_dir / f"{f.stem}_p{part_idx}.txt").write_text("".join(buf), encoding="utf-8")
+                          part_idx += 1
+                          buf = []
+                          cur_len = 0
+                      buf.append(line)
+                      cur_len += len(line)
+                  if buf:
+                      (dst_dir / f"{f.stem}_p{part_idx}.txt").write_text("".join(buf), encoding="utf-8")
+          PYEOF
+            RCLONE_DRIVE_EXPORT_FORMATS=txt rclone copy /tmp/out_gdrive/base_gdoc "${DEST_ROOT}/base" "${ROOT_FLAGS[@]}" --drive-import-formats txt --drive-export-formats txt --transfers 2 --checkers 4 --tpslimit 4 --retries 1 --verbose
           fi
 
       - name: Summary
@@ -137,4 +156,4 @@ jobs:
         if: always()
         shell: bash
         run: |
-          rm -rf ./out_gdrive ~/.config/rclone/rclone.conf * || true
+          rm -rf /tmp/out_gdrive ~/.config/rclone/rclone.conf * || true
