@@ -125,46 +125,76 @@ jobs:
           src_dir = Path("/tmp/out_gdrive/base")
           dst_dir = Path("/tmp/out_gdrive/base_gdoc")
           dst_dir.mkdir(parents=True, exist_ok=True)
-          MAX_CHARS = 780_000
+          MAX_CHARS = 920_000
 
-          def get_group(stem: str) -> str:
-              if stem in ("00_MANIFEST", "00_SYMBOL_GRAPH"):
-                  return stem
+          part_idx = 1
+          buf = []
+          cur_len = 0
+          pack_contents = []
+          current_sources = []
+
+          def flush(idx, chunks, sources, length):
+              if chunks:
+                  pack_name = f"00_BASE_pack{idx:03d}"
+                  (dst_dir / f"{pack_name}.txt").write_text("".join(chunks), encoding="utf-8")
+                  pack_contents.append((pack_name, length, list(sources)))
+                  return idx + 1, [], 0, []
+              return idx, chunks, 0, []
+
+          def module_name(stem: str) -> str:
               m = re.match(r"^(\d{2}_(?:IO_EDF|RC_TPL|[A-Z0-9]+))", stem)
               return m.group(1) if m else stem.split("_part")[0]
 
-          def flush(group, part_idx, buf):
-              if buf:
-                  (dst_dir / f"{group}_pack{part_idx:02d}.txt").write_text("".join(buf), encoding="utf-8")
-                  return part_idx + 1, [], 0
-              return part_idx, buf, 0
-
-          groups = defaultdict(list)
           for f in sorted(src_dir.glob("*.md")):
-              groups[get_group(f.stem)].append(f)
+              content = f.read_text(encoding="utf-8", errors="replace").replace("\x00", "")
+              chunk = f"\n\n<!-- SOURCE: {f.stem} -->\n{content}"
+              if len(chunk) <= MAX_CHARS:
+                  if cur_len + len(chunk) > MAX_CHARS and buf:
+                      part_idx, buf, cur_len, current_sources = flush(part_idx, buf, current_sources, cur_len)
+                  piece = chunk.lstrip("\n") if not buf else chunk
+                  buf.append(piece)
+                  cur_len += len(piece)
+                  current_sources.append(f.stem)
+              else:
+                  part_idx, buf, cur_len, current_sources = flush(part_idx, buf, current_sources, cur_len)
+                  for line in chunk.splitlines(keepends=True):
+                      if cur_len + len(line) > MAX_CHARS and buf:
+                          part_idx, buf, cur_len, current_sources = flush(part_idx, buf, current_sources, cur_len)
+                      buf.append(line)
+                      cur_len += len(line)
+                      if f.stem not in current_sources:
+                          current_sources.append(f.stem)
 
-          for group, files in sorted(groups.items()):
-              part_idx = 1
-              buf = []
-              cur_len = 0
+          flush(part_idx, buf, current_sources, cur_len)
 
-              for f in files:
-                  content = f.read_text(encoding="utf-8", errors="replace").replace("\x00", "")
-                  chunk = f"\n\n<!-- SOURCE: {f.stem} -->\n{content}"
-                  if len(chunk) <= MAX_CHARS:
-                      if cur_len + len(chunk) > MAX_CHARS and buf:
-                          part_idx, buf, cur_len = flush(group, part_idx, buf)
-                      piece = chunk.lstrip("\n") if not buf else chunk
-                      buf.append(piece)
-                      cur_len += len(piece)
-                  else:
-                      part_idx, buf, cur_len = flush(group, part_idx, buf)
-                      for line in chunk.splitlines(keepends=True):
-                          if cur_len + len(line) > MAX_CHARS and buf:
-                              part_idx, buf, cur_len = flush(group, part_idx, buf)
-                          buf.append(line)
-                          cur_len += len(line)
-              flush(group, part_idx, buf)
+          module_to_packs = defaultdict(list)
+          for pack_name, _, sources in pack_contents:
+              for s in sources:
+                  mod = module_name(s)
+                  if pack_name not in module_to_packs[mod]:
+                      module_to_packs[mod].append(pack_name)
+
+          idx_lines = [
+              "# 00_PACK_INDEX ? ????????? ??????? ???? Remet",
+              "",
+              f"?????? ???????: {len(pack_contents)} (?? {MAX_CHARS:,} ???????? ? ???????).",
+              "????????? ?????? ??????? ????? (git diff ?? ??????? ?????) ??????????? ? ????????? 00_LIVE_CHANGES.",
+              "",
+              "## ?? ?????? ?????? (?????? -> ??????)",
+          ]
+          for mod, packs in sorted(module_to_packs.items()):
+              idx_lines.append(f"- {mod}: {', '.join(packs)}")
+
+          idx_lines.extend(["", "## ????? ??????? ??????"])
+          for pack_name, length, sources in pack_contents:
+              idx_lines.append(f"- {pack_name} ({length:,} chars): {', '.join(sources)}")
+
+          manifest = src_dir / "00_MANIFEST.md"
+          if manifest.exists():
+              m_text = manifest.read_text(encoding="utf-8", errors="replace").replace("\x00", "")
+              idx_lines.extend(["", "## 00_MANIFEST", m_text[:300_000]])
+
+          (dst_dir / "00_PACK_INDEX.txt").write_text("\n".join(idx_lines)[:MAX_CHARS], encoding="utf-8")
           PYEOF
             RCLONE_DRIVE_EXPORT_FORMATS=txt rclone copy /tmp/out_gdrive/base_gdoc "${DEST_ROOT}/base" "${ROOT_FLAGS[@]}" --drive-import-formats txt --drive-export-formats txt --transfers 2 --checkers 4 --tpslimit 4 --retries 1 --verbose 2>&1 | tee /tmp/rclone_base.log || BASE_RC=$?
           fi
