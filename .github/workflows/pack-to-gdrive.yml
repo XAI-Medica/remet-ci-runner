@@ -158,7 +158,7 @@ jobs:
               return m.group(1) if m else stem.split("_part")[0]
 
           def add_piece(piece_str, source_stem):
-              nonlocal part_idx, buf, cur_bytes, cur_chars, cur_words, current_sources
+              global part_idx, buf, cur_bytes, cur_chars, cur_words, current_sources
               pb = len(piece_str.encode("utf-8"))
               pc = len(piece_str)
               pw = len(WORD_RE.findall(piece_str))
