@@ -114,7 +114,7 @@ jobs:
           : > /tmp/rclone_live.log
           rm -f /tmp/tg_alert.txt
 
-          # 1. Consolidate base packs (<=920k chars) + 00_PACK_INDEX and upload as Google Docs
+          # 1. Consolidate base packs (<=400k chars for reliable Notebook import) + 00_PACK_INDEX
           if [ -d "/tmp/out_gdrive/base" ]; then
             rm -rf /tmp/out_gdrive/base_gdoc
             python3 - <<'PYEOF'
@@ -125,7 +125,7 @@ jobs:
           src_dir = Path("/tmp/out_gdrive/base")
           dst_dir = Path("/tmp/out_gdrive/base_gdoc")
           dst_dir.mkdir(parents=True, exist_ok=True)
-          MAX_CHARS = 920_000
+          MAX_CHARS = 400_000
 
           part_idx = 1
           buf = []
@@ -192,7 +192,7 @@ jobs:
           manifest = src_dir / "00_MANIFEST.md"
           if manifest.exists():
               m_text = manifest.read_text(encoding="utf-8", errors="replace").replace("\x00", "")
-              idx_lines.extend(["", "## 00_MANIFEST", m_text[:300_000]])
+              idx_lines.extend(["", "## 00_MANIFEST", m_text[:200_000]])
 
           (dst_dir / "00_PACK_INDEX.txt").write_text("\n".join(idx_lines)[:MAX_CHARS], encoding="utf-8")
           PYEOF
