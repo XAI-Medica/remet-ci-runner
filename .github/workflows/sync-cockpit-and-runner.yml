@@ -1,0 +1,94 @@
+name: Sync Cockpit & Workflows from Private Remet
+
+on:
+  workflow_dispatch:
+    inputs:
+      private_branch:
+        description: 'Source branch in XAI-Medica/Remet'
+        required: true
+        default: 'master'
+      sync_workflows:
+        description: 'Sync public-ci-runner/.github/workflows/* into .github/workflows/'
+        required: false
+        default: 'true'
+        type: choice
+        options:
+          - 'true'
+          - 'false'
+      sync_docs:
+        description: 'Sync docs/ PWA files into docs/'
+        required: false
+        default: 'true'
+        type: choice
+        options:
+          - 'true'
+          - 'false'
+
+permissions:
+  contents: write
+
+jobs:
+  sync-from-private:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Configure git UTF-8 & LF safety
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.quotepath false
+
+      - name: Checkout Public Runner
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Checkout Private Remet (sparse)
+        uses: actions/checkout@v4
+        with:
+          repository: XAI-Medica/Remet
+          ref: ${{ inputs.private_branch || 'master' }}
+          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          path: _private_remet
+          fetch-depth: 1
+
+      - name: Verify and sync docs/ & workflows
+        run: |
+          if [ -f "_private_remet/scripts/check_docs_sync.py" ]; then
+            python3 _private_remet/scripts/check_docs_sync.py \
+              --docs _private_remet/docs \
+              --strict
+          fi
+
+          if [ "${{ inputs.sync_docs }}" = "true" ] && [ -d "_private_remet/docs" ]; then
+            mkdir -p docs
+            for f in index.html remet-pipeline-cockpit.html manifest.webmanifest sw.js; do
+              if [ ! -f "_private_remet/docs/$f" ]; then
+                echo "ERROR: Required PWA file docs/$f not found in private repo"
+                exit 1
+              fi
+              cp -f "_private_remet/docs/$f" "docs/$f"
+            done
+          fi
+
+          if [ "${{ inputs.sync_workflows }}" = "true" ] && [ -d "_private_remet/public-ci-runner/.github/workflows" ]; then
+            mkdir -p .github/workflows
+            cp -f _private_remet/public-ci-runner/.github/workflows/*.yml .github/workflows/
+          fi
+
+          if [ -f "_private_remet/scripts/check_encodings.py" ]; then
+            python3 _private_remet/scripts/check_encodings.py --root ./docs --strict
+          fi
+
+          rm -rf _private_remet
+
+      - name: Commit & Push updated files to Public Runner
+        run: |
+          git config user.name "remet-ci-sync[bot]"
+          git config user.email "remet-ci-sync[bot]@users.noreply.github.com"
+          git status --short
+          if [ -n "$(git status --porcelain)" ]; then
+            git add docs/ .github/workflows/
+            git commit -m "chore(sync): update docs/ and workflows from XAI-Medica/Remet@${{ inputs.private_branch || 'master' }}"
+            git push
+          else
+            echo "Already in sync; nothing to commit."
+          fi

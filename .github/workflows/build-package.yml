@@ -383,33 +383,43 @@ jobs:
           Write-Host "Google Drive upload completed successfully!"
 
       # -----------------------------------------------------------------------
-      # Optional Encrypted Artifacts (Zero leakage if downloaded by third party)
+      # Optional Encrypted Backup Archive -> Private Google Drive (no public artifacts)
       # -----------------------------------------------------------------------
-      - name: Encrypt and Upload Artifacts (Optional)
+      - name: Encrypt and Upload Backup Archive to Private Google Drive (Optional)
         if: always()
         shell: pwsh
         env:
           KEY: ${{ secrets.ARTIFACTS_ENCRYPTION_KEY }}
+          RCLONE_B64: ${{ secrets.RCLONE_REMOTE_CONFIG_B64 }}
         run: |
-          if (-not $env:KEY) {
-            Write-Host "ARTIFACTS_ENCRYPTION_KEY not set. Skipping public artifact upload to keep proprietary code/binaries 100% secret."
+          if (-not $env:KEY -or [string]::IsNullOrWhiteSpace($env:RCLONE_B64)) {
+            Write-Host "ARTIFACTS_ENCRYPTION_KEY or RCLONE_REMOTE_CONFIG_B64 not set. Skipping encrypted archive upload (no public GitHub artifact created)."
             return
           }
           if (-not (Test-Path "OutPut")) {
-            Write-Host "OutPut directory does not exist. Skipping encrypted artifacts upload."
+            Write-Host "OutPut directory does not exist. Skipping encrypted archive upload."
             return
           }
-          Write-Host "Encrypting build outputs with AES-256..."
-          7z a -p"$env:KEY" -mhe=on "encrypted-build-$env:TARGET_BRANCH.7z" OutPut/
-          echo "UPLOAD_ENCRYPTED=true" >> $env:GITHUB_ENV
+          $safeBranch = $env:TARGET_BRANCH -replace '[^a-zA-Z0-9._-]', '-'
+          $tmpDir = Join-Path $env:RUNNER_TEMP "remet_private_archive"
+          New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null
+          $archivePath = Join-Path $tmpDir "encrypted-build-$safeBranch.7z"
+          7z a -p"$env:KEY" -mhe=on $archivePath OutPut/ > (Join-Path $tmpDir "7z_pack.log") 2>&1
 
-      - name: Upload Encrypted Artifact
-        if: env.UPLOAD_ENCRYPTED == 'true'
-        uses: actions/upload-artifact@v4
-        with:
-          name: encrypted-build
-          path: encrypted-build-*.7z
-          retention-days: 7
+          $rcloneExe = (Get-ChildItem -Path "$env:RUNNER_TEMP\rclone" -Filter "rclone.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1).FullName
+          if (-not $rcloneExe) {
+            Invoke-WebRequest -Uri "https://downloads.rclone.org/rclone-current-windows-amd64.zip" -OutFile "$env:RUNNER_TEMP\rclone.zip"
+            Expand-Archive -Path "$env:RUNNER_TEMP\rclone.zip" -DestinationPath "$env:RUNNER_TEMP\rclone" -Force
+            $rcloneExe = (Get-ChildItem -Path "$env:RUNNER_TEMP\rclone" -Filter "rclone.exe" -Recurse | Select-Object -First 1).FullName
+          }
+          $rcloneCfgDir = "$env:USERPROFILE\.config\rclone"
+          New-Item -ItemType Directory -Force -Path $rcloneCfgDir | Out-Null
+          [IO.File]::WriteAllBytes("$rcloneCfgDir\rclone.conf", [Convert]::FromBase64String($env:RCLONE_B64))
+          $dest = "gdrive:ci-private-logs/build-package-$safeBranch-${{ github.run_number }}"
+          & $rcloneExe copy $tmpDir $dest --quiet
+          Remove-Item -Force "$rcloneCfgDir\rclone.conf" -ErrorAction SilentlyContinue
+          Remove-Item -Recurse -Force $tmpDir, "$env:RUNNER_TEMP\rclone", "$env:RUNNER_TEMP\rclone.zip" -ErrorAction SilentlyContinue
+          Write-Host "Uploaded encrypted build archive to private Google Drive (no public GitHub artifact created)."
 
       - name: Clean Runner Workspace
         if: always()

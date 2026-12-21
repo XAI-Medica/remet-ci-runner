@@ -340,6 +340,37 @@ jobs:
                   "Temporary `QA_TEST_INSTRUCTIONS.md` is present in PR root — archive protocol + `QA_REPORT_QMS.md`/`QA_REPORT_DEV.md` into `docs/verification/` before release."
               )
 
+          # 4c. PWA Cockpit docs/ validation (when docs/ modified and check_docs_sync.py exists)
+          touched_docs = [f for f in changed_files if f.startswith("docs/")]
+          if touched_docs and Path("scripts/check_docs_sync.py").is_file():
+              cockpit_present = (
+                  Path("docs/remet-pipeline-cockpit.html").is_file()
+                  or any(
+                      f in {
+                          "docs/index.html",
+                          "docs/remet-pipeline-cockpit.html",
+                          "docs/manifest.webmanifest",
+                          "docs/sw.js",
+                      }
+                      for f in touched_docs
+                  )
+              )
+              if cockpit_present:
+                  docs_res = subprocess.run(
+                      [sys.executable, "scripts/check_docs_sync.py", "--docs", "./docs", "--strict"],
+                      capture_output=True,
+                      text=True,
+                      check=False,
+                  )
+                  if docs_res.returncode != 0:
+                      detail = (docs_res.stdout or docs_res.stderr or "check_docs_sync.py failed").strip().splitlines()
+                      errors.append("PWA Cockpit docs/ validation failed: " + "; ".join(detail[-5:]))
+                      summary_lines.append("| Docs / PWA Cockpit sync | ❌ FAIL |")
+                  else:
+                      summary_lines.append("| Docs / PWA Cockpit sync | ✅ PASS |")
+              else:
+                  summary_lines.append("| Docs / PWA Cockpit sync | ℹ️ SKIP (no Cockpit PWA files in docs/) |")
+
           # 5. Authorized Merger & Protected Access/CI Config Guard (.github/ALLOWED_MERGERS)
           def load_allowed_from_base():
               res = subprocess.run(

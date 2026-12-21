@@ -1,0 +1,182 @@
+name: Build & Test Remet (Public Runner)
+
+on:
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: 'Branch in private repo (XAI-Medica/Remet)'
+        required: true
+        default: 'master'
+      solution:
+        description: 'Target solution'
+        required: true
+        default: 'Remet19.sln'
+        type: choice
+        options:
+          - Remet19.sln
+          - Install.sln
+      platform:
+        description: 'Platform (x64 or Win32)'
+        required: true
+        default: 'x64'
+        type: choice
+        options:
+          - x64
+          - Win32
+      configuration:
+        description: 'Configuration'
+        required: true
+        default: 'Debug_Remet'
+        type: choice
+        options:
+          - Debug_Remet
+          - Release_Remet
+          - Installer_Release
+      toolset:
+        description: 'MSVC PlatformToolset'
+        required: false
+        default: 'v143'
+      run_cpp_tests:
+        description: 'Run C++ & Python unit tests via scripts/run_unit_tests.py'
+        required: false
+        default: 'true'
+        type: choice
+        options:
+          - 'true'
+          - 'false'
+
+jobs:
+  build-and-test:
+    runs-on: windows-2022
+    timeout-minutes: 90
+    env:
+      PRIVATE_REPO: "XAI-Medica/Remet"
+      SOLUTION: ${{ inputs.solution || 'Remet19.sln' }}
+      PLATFORM: ${{ inputs.platform || 'x64' }}
+      CONFIGURATION: ${{ inputs.configuration || 'Debug_Remet' }}
+      TOOLSET: ${{ inputs.toolset || 'v143' }}
+      OutPut: ${{ github.workspace }}\OutPut
+      tmpProj: ${{ github.workspace }}\tmpProj
+    steps:
+      - name: Configure Git (preserve line endings & UTF-8)
+        shell: pwsh
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.quotepath false
+
+      - name: Checkout Private Repo
+        uses: actions/checkout@v4
+        with:
+          repository: XAI-Medica/Remet
+          ref: ${{ inputs.branch || 'master' }}
+          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          fetch-depth: 20
+
+      - name: Encoding & BOM Gate (changed files + .rc UTF-16 LE)
+        shell: pwsh
+        run: |
+          if (Test-Path scripts/check_encodings.py) {
+            python scripts/check_encodings.py --root . --changed-only --strict > encoding_gate.log 2>&1
+            if ($LASTEXITCODE -ne 0) {
+              Write-Error "Encoding & BOM Gate failed. See private Google Drive logs."
+              exit $LASTEXITCODE
+            }
+            Write-Host "Encoding & BOM Gate passed."
+          }
+
+      - name: Download Alpha SDK
+        if: inputs.solution == 'Remet19.sln'
+        shell: pwsh
+        env:
+          PRIVATE_TOKEN: ${{ secrets.PRIVATE_REPO_TOKEN }}
+        run: |
+          $headers = @{
+            Authorization = "Bearer $env:PRIVATE_TOKEN"
+            Accept = "application/octet-stream"
+          }
+          $release = Invoke-RestMethod -Uri "https://api.github.com/repos/$env:PRIVATE_REPO/releases/tags/alpha-sdk-v1" -Headers @{ Authorization = "Bearer $env:PRIVATE_TOKEN" }
+          $asset = $release.assets | Where-Object { $_.name -eq "Alpha_Sdk.zip" }
+          Invoke-WebRequest -Uri $asset.url -OutFile "Alpha_Sdk.zip" -Headers $headers
+          Expand-Archive -Path Alpha_Sdk.zip -DestinationPath . -Force
+          Remove-Item Alpha_Sdk.zip -Force
+          Write-Host "Alpha SDK unpacked."
+
+      - name: Setup MSBuild (VS 2022)
+        uses: microsoft/setup-msbuild@v2
+
+      - name: Restore NuGet Packages
+        if: inputs.solution == 'Remet19.sln'
+        shell: pwsh
+        run: |
+          nuget restore Remet19.sln > nuget_restore.log 2>&1
+          if ($LASTEXITCODE -ne 0) {
+            Write-Error "NuGet restore failed (exit code $LASTEXITCODE). See private Google Drive logs."
+            exit $LASTEXITCODE
+          }
+
+      - name: Build Solution
+        shell: pwsh
+        run: |
+          msbuild $env:SOLUTION `
+            /p:Configuration=$env:CONFIGURATION `
+            /p:Platform=$env:PLATFORM `
+            /p:PlatformToolset=$env:TOOLSET `
+            /m /nr:false /v:quiet `
+            /fl /flp:logfile=msbuild.log;verbosity=normal > msbuild_console.log 2>&1
+          $rc = $LASTEXITCODE
+          if ($rc -ne 0) {
+            Write-Error "MSBuild failed (exit code $rc). See private Google Drive logs."
+            exit $rc
+          }
+          Write-Host "MSBuild succeeded ($env:CONFIGURATION | $env:PLATFORM)."
+
+      - name: Run Unit Tests
+        shell: pwsh
+        run: |
+          if (-not (Test-Path scripts/run_unit_tests.py)) {
+            "scripts/run_unit_tests.py not found." | Out-File unittest.log
+            exit 0
+          }
+          if ("${{ inputs.run_cpp_tests }}" -eq "true" -and $env:CONFIGURATION -eq "Debug_Remet") {
+            $testArch = if ($env:PLATFORM -eq "Win32") { "win32" } else { "x64" }
+            python scripts/run_unit_tests.py --arch $testArch --no-hardware --timeout 300 > unittest.log 2>&1
+          } else {
+            python scripts/run_unit_tests.py --py-only > unittest.log 2>&1
+          }
+          $rc = $LASTEXITCODE
+          Write-Host "Unit tests finished with exit code $rc. Full report uploaded to private Google Drive."
+          exit $rc
+
+      - name: Upload Logs & Test Report to Private Google Drive (no public artifacts)
+        if: always()
+        shell: pwsh
+        env:
+          RCLONE_B64: ${{ secrets.RCLONE_REMOTE_CONFIG_B64 }}
+        run: |
+          $logDir = Join-Path $env:RUNNER_TEMP "remet_private_logs"
+          New-Item -ItemType Directory -Force -Path $logDir | Out-Null
+          $files = @("encoding_gate.log", "nuget_restore.log", "msbuild.log", "msbuild_console.log", "unittest.log", "OutPut/test_reports/unit_test_report.html")
+          $copied = 0
+          foreach ($f in $files) {
+            if (Test-Path $f) {
+              Copy-Item $f -Destination $logDir -Force
+              $copied++
+            }
+          }
+          if ($copied -gt 0 -and -not [string]::IsNullOrWhiteSpace($env:RCLONE_B64)) {
+            Invoke-WebRequest -Uri "https://downloads.rclone.org/rclone-current-windows-amd64.zip" -OutFile "$env:RUNNER_TEMP\rclone.zip"
+            Expand-Archive -Path "$env:RUNNER_TEMP\rclone.zip" -DestinationPath "$env:RUNNER_TEMP\rclone" -Force
+            $rcloneExe = (Get-ChildItem -Path "$env:RUNNER_TEMP\rclone" -Filter "rclone.exe" -Recurse | Select-Object -First 1).FullName
+            $rcloneCfgDir = "$env:USERPROFILE\.config\rclone"
+            New-Item -ItemType Directory -Force -Path $rcloneCfgDir | Out-Null
+            [IO.File]::WriteAllBytes("$rcloneCfgDir\rclone.conf", [Convert]::FromBase64String($env:RCLONE_B64))
+            $dest = "gdrive:ci-private-logs/remet-build-$($env:CONFIGURATION)-$($env:PLATFORM)-${{ github.run_number }}"
+            & $rcloneExe copy $logDir $dest --quiet
+            Remove-Item -Force "$rcloneCfgDir\rclone.conf" -ErrorAction SilentlyContinue
+            Remove-Item -Recurse -Force "$env:RUNNER_TEMP\rclone", "$env:RUNNER_TEMP\rclone.zip" -ErrorAction SilentlyContinue
+            Write-Host "Uploaded $copied private log file(s) to private Google Drive (no public GitHub artifact created)."
+          } else {
+            Write-Host "Skipped private log upload (copied=$copied, rclone_configured=$(-not [string]::IsNullOrWhiteSpace($env:RCLONE_B64)))."
+          }
+          Remove-Item -Recurse -Force $logDir -ErrorAction SilentlyContinue
+          Remove-Item -Force encoding_gate.log, nuget_restore.log, msbuild.log, msbuild_console.log, unittest.log -ErrorAction SilentlyContinue

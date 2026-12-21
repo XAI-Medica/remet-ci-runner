@@ -119,35 +119,77 @@ jobs:
         uses: microsoft/setup-msbuild@v3
 
       - name: Restore NuGet Packages
-        run: nuget restore Remet19.sln
+        shell: pwsh
+        run: |
+          $logDir = Join-Path $env:RUNNER_TEMP "remet_private_logs"
+          New-Item -ItemType Directory -Force -Path $logDir | Out-Null
+          nuget restore Remet19.sln > (Join-Path $logDir "nuget_restore.log") 2>&1
+          if ($LASTEXITCODE -ne 0) {
+            Write-Error "NuGet restore failed (exit code $LASTEXITCODE). See private Google Drive logs."
+            exit $LASTEXITCODE
+          }
 
       - name: Build Debug (Win32)
-        run: MSBuild.exe /m:1 Remet19.sln "/t:Clean;Build" /p:Configuration=Debug_Remet /p:Platform=Win32 /v:minimal
+        shell: pwsh
+        run: |
+          $logDir = Join-Path $env:RUNNER_TEMP "remet_private_logs"
+          New-Item -ItemType Directory -Force -Path $logDir | Out-Null
+          $msbLog = Join-Path $logDir "msbuild_Win32.log"
+          $msbCon = Join-Path $logDir "msbuild_Win32_console.log"
+          MSBuild.exe /m:1 Remet19.sln "/t:Clean;Build" /p:Configuration=Debug_Remet /p:Platform=Win32 /v:quiet /fl /flp:logfile="$msbLog";verbosity=normal > $msbCon 2>&1
+          if ($LASTEXITCODE -ne 0) {
+            Write-Error "MSBuild Debug_Remet Win32 failed (exit code $LASTEXITCODE). See private Google Drive logs."
+            exit $LASTEXITCODE
+          }
+          Write-Host "MSBuild Debug_Remet Win32 succeeded."
 
       - name: Build Debug (x64)
-        run: MSBuild.exe /m:1 Remet19.sln "/t:Clean;Build" /p:Configuration=Debug_Remet /p:Platform=x64 /v:minimal
+        shell: pwsh
+        run: |
+          $logDir = Join-Path $env:RUNNER_TEMP "remet_private_logs"
+          New-Item -ItemType Directory -Force -Path $logDir | Out-Null
+          $msbLog = Join-Path $logDir "msbuild_x64.log"
+          $msbCon = Join-Path $logDir "msbuild_x64_console.log"
+          MSBuild.exe /m:1 Remet19.sln "/t:Clean;Build" /p:Configuration=Debug_Remet /p:Platform=x64 /v:quiet /fl /flp:logfile="$msbLog";verbosity=normal > $msbCon 2>&1
+          if ($LASTEXITCODE -ne 0) {
+            Write-Error "MSBuild Debug_Remet x64 failed (exit code $LASTEXITCODE). See private Google Drive logs."
+            exit $LASTEXITCODE
+          }
+          Write-Host "MSBuild Debug_Remet x64 succeeded."
 
-      # Encrypt debug artifacts if key is provided (keeps code 100% secret)
-      - name: Encrypt Artifacts
+      - name: Package & Upload Logs / Binaries to Private Google Drive (no public artifacts)
+        if: always()
         shell: pwsh
         env:
           KEY: ${{ secrets.ARTIFACTS_ENCRYPTION_KEY }}
+          RCLONE_B64: ${{ secrets.RCLONE_REMOTE_CONFIG_B64 }}
         run: |
-          if ($env:KEY) {
-            $safeBranch = $env:TARGET_BRANCH -replace '[^a-zA-Z0-9._-]', '-'
-            7z a -p"$env:KEY" -mhe=on "encrypted-debug-$safeBranch.7z" OutPut/
-            echo "UPLOAD_ENCRYPTED=true" >> $env:GITHUB_ENV
-          } else {
-            Write-Host "ARTIFACTS_ENCRYPTION_KEY not set. Skipping public artifact upload to keep binaries private."
+          $logDir = Join-Path $env:RUNNER_TEMP "remet_private_logs"
+          New-Item -ItemType Directory -Force -Path $logDir | Out-Null
+          $safeBranch = $env:TARGET_BRANCH -replace '[^a-zA-Z0-9._-]', '-'
+
+          if ((Test-Path "OutPut") -and $env:KEY) {
+            $archivePath = Join-Path $logDir "encrypted-debug-$safeBranch.7z"
+            7z a -p"$env:KEY" -mhe=on $archivePath OutPut/ > (Join-Path $logDir "7z_pack.log") 2>&1
           }
 
-      - name: Upload Encrypted Artifact
-        if: env.UPLOAD_ENCRYPTED == 'true'
-        uses: actions/upload-artifact@v4
-        with:
-          name: encrypted-debug
-          path: encrypted-debug-*.7z
-          retention-days: 7
+          $fileCount = (Get-ChildItem -Path $logDir -File -ErrorAction SilentlyContinue | Measure-Object).Count
+          if ($fileCount -gt 0 -and -not [string]::IsNullOrWhiteSpace($env:RCLONE_B64)) {
+            Invoke-WebRequest -Uri "https://downloads.rclone.org/rclone-current-windows-amd64.zip" -OutFile "$env:RUNNER_TEMP\rclone.zip"
+            Expand-Archive -Path "$env:RUNNER_TEMP\rclone.zip" -DestinationPath "$env:RUNNER_TEMP\rclone" -Force
+            $rcloneExe = (Get-ChildItem -Path "$env:RUNNER_TEMP\rclone" -Filter "rclone.exe" -Recurse | Select-Object -First 1).FullName
+            $rcloneCfgDir = "$env:USERPROFILE\.config\rclone"
+            New-Item -ItemType Directory -Force -Path $rcloneCfgDir | Out-Null
+            [IO.File]::WriteAllBytes("$rcloneCfgDir\rclone.conf", [Convert]::FromBase64String($env:RCLONE_B64))
+            $dest = "gdrive:ci-private-logs/build-debug-only-$safeBranch-${{ github.run_number }}"
+            & $rcloneExe copy $logDir $dest --quiet
+            Remove-Item -Force "$rcloneCfgDir\rclone.conf" -ErrorAction SilentlyContinue
+            Remove-Item -Recurse -Force "$env:RUNNER_TEMP\rclone", "$env:RUNNER_TEMP\rclone.zip" -ErrorAction SilentlyContinue
+            Write-Host "Uploaded $fileCount private file(s) to private Google Drive (no public GitHub artifact created)."
+          } else {
+            Write-Host "Skipped private upload (files=$fileCount, rclone_configured=$(-not [string]::IsNullOrWhiteSpace($env:RCLONE_B64)))."
+          }
+          Remove-Item -Recurse -Force $logDir -ErrorAction SilentlyContinue
 
       - name: Post Final Commit Status
         if: always() && env.TARGET_SHA != ''

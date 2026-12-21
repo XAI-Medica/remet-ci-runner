@@ -1,0 +1,911 @@
+<!doctype html>
+<html lang="uk">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="theme-color" content="#0f172a" />
+  <link rel="manifest" href="./manifest.webmanifest" />
+  <title>Remet Pipeline Cockpit</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --panel: #1e293b;
+      --panel-2: #0b1220;
+      --text: #e2e8f0;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --ok: #22c55e;
+      --warn: #f59e0b;
+      --err: #ef4444;
+      --border: #334155;
+      --radius: 10px;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      padding-bottom: 76px;
+    }
+    header {
+      position: sticky;
+      top: 0;
+      z-index: 20;
+      background: rgba(15, 23, 42, 0.95);
+      backdrop-filter: blur(8px);
+      border-bottom: 1px solid var(--border);
+      padding: 12px 16px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    header h1 { margin: 0; font-size: 1.05rem; }
+    .badge {
+      font-size: 0.74rem;
+      padding: 3px 8px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      color: var(--muted);
+      display: inline-block;
+    }
+    .badge.ok { border-color: var(--ok); color: var(--ok); }
+    .badge.warn { border-color: var(--warn); color: var(--warn); }
+    .badge.err { border-color: var(--err); color: var(--err); }
+    .container { max-width: 1100px; margin: 0 auto; padding: 14px; }
+    .stepper {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 8px;
+      margin-bottom: 14px;
+    }
+    .step {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 9px 6px;
+      font-size: 0.82rem;
+      cursor: pointer;
+      text-align: center;
+    }
+    .step.active { border-color: var(--accent); color: var(--accent); font-weight: 600; }
+    .step.done { border-color: var(--ok); color: var(--ok); }
+    .tabs { display: flex; gap: 8px; margin-bottom: 14px; flex-wrap: wrap; }
+    .tab-btn {
+      background: var(--panel);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 8px 14px;
+      cursor: pointer;
+      font-size: 0.9rem;
+    }
+    .tab-btn.active { background: var(--accent); color: #0f172a; border-color: var(--accent); font-weight: 600; }
+    .panel {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 15px;
+      margin-bottom: 14px;
+    }
+    .panel h2 { margin-top: 0; font-size: 1rem; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
+    label { display: block; font-size: 0.82rem; color: var(--muted); margin-bottom: 4px; }
+    input, select, textarea {
+      width: 100%;
+      background: var(--panel-2);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 9px 10px;
+      font-family: inherit;
+      font-size: 0.9rem;
+    }
+    textarea { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; min-height: 120px; }
+    .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-top: 12px; }
+    button.btn, label.file-btn {
+      background: var(--accent);
+      color: #0f172a;
+      border: none;
+      border-radius: 8px;
+      padding: 9px 14px;
+      font-weight: 600;
+      cursor: pointer;
+      font-size: 0.88rem;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+    button.btn.secondary, label.file-btn.secondary { background: transparent; color: var(--text); border: 1px solid var(--border); }
+    button.btn.ok { background: var(--ok); color: #052e16; }
+    button.btn.warn { background: var(--warn); color: #451a03; }
+    button.btn:disabled { opacity: 0.45; cursor: not-allowed; }
+    .hidden { display: none !important; }
+    pre.code {
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px;
+      overflow-x: auto;
+      font-size: 0.8rem;
+      line-height: 1.45;
+      margin: 10px 0 0;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .check-item { display: flex; gap: 8px; align-items: center; margin: 6px 0; font-size: 0.88rem; }
+    .check-item input[type="checkbox"] { width: auto; }
+    .log-list { list-style: none; padding: 0; margin: 0; }
+    .log-list li {
+      border-bottom: 1px solid var(--border);
+      padding: 8px 0;
+      font-size: 0.85rem;
+      display: flex;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+      align-items: center;
+    }
+    .log-list a { color: var(--accent); text-decoration: none; }
+    .hint { font-size: 0.8rem; color: var(--muted); margin: 6px 0 0; }
+    .mobile-nav {
+      display: none;
+      position: fixed;
+      bottom: 0;
+      left: 0;
+      right: 0;
+      background: var(--panel);
+      border-top: 1px solid var(--border);
+      justify-content: space-around;
+      padding: 6px 4px;
+      z-index: 30;
+    }
+    .mobile-nav button {
+      background: none;
+      border: none;
+      color: var(--muted);
+      font-size: 0.72rem;
+      padding: 6px 4px;
+      cursor: pointer;
+    }
+    .mobile-nav button.active { color: var(--accent); font-weight: 600; }
+    @media (max-width: 720px) {
+      .tabs { display: none; }
+      .mobile-nav { display: flex; }
+      .stepper { grid-template-columns: repeat(2, 1fr); }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <h1>Remet Pipeline Cockpit</h1>
+      <span id="modeBadge" class="badge warn">Demo / Dry-run</span>
+      <span id="runnerBadge" class="badge">runner: public</span>
+      <span id="activeBranchBadge" class="badge">branch: master</span>
+    </div>
+    <div class="row" style="margin-top:0">
+      <label style="margin:0; display:flex; align-items:center; gap:6px; font-size:0.8rem; color:var(--text)">
+        <input type="checkbox" id="liveToggle" style="width:auto" /> Live GitHub API
+      </label>
+    </div>
+  </header>
+
+  <div class="container">
+    <div class="stepper">
+      <div class="step active" data-tab="pack" id="step-pack">1. Pack</div>
+      <div class="step" data-tab="gate" id="step-gate">2. Patch &amp; Gate</div>
+      <div class="step" data-tab="build" id="step-build">3. Build &amp; Test</div>
+      <div class="step" data-tab="settings" id="step-runs">4. Runs &amp; Share</div>
+    </div>
+
+    <div class="tabs">
+      <button class="tab-btn active" data-tab="pack">1. Pack (NotebookLM)</button>
+      <button class="tab-btn" data-tab="gate">2. Cloud Patch (Share)</button>
+      <button class="tab-btn" data-tab="build">3. Build &amp; QA</button>
+      <button class="tab-btn" data-tab="refactor">PR / Git</button>
+      <button class="tab-btn" data-tab="settings">GitHub &amp; History</button>
+    </div>
+
+    <!-- TAB 1: PACK -->
+    <section id="tab-pack" class="tab-section">
+      <div class="panel">
+        <h2>Упакування кодової бази (Public Runner &rarr; pack-to-gdrive.yml)</h2>
+        <p class="hint">Запускає існуючий <code>pack-to-gdrive.yml</code> на <code>XAI-Medica/remet-ci-runner</code> з in-place оновленням на приватному Google Drive (збереження <code>fileId</code> для NotebookLM).</p>
+        <div class="grid" style="margin-top:10px">
+          <div>
+            <label for="packMode">Mode</label>
+            <select id="packMode">
+              <option value="delta" selected>delta (00_LIVE_CHANGES)</option>
+              <option value="full">full (повний base-пак)</option>
+              <option value="both">both (delta + full)</option>
+            </select>
+          </div>
+          <div>
+            <label for="packBaseRef">Base ref (для delta diff)</label>
+            <input id="packBaseRef" value="master" />
+          </div>
+          <div>
+            <label for="packGdriveFolderId">Google Drive Folder ID (опціонально)</label>
+            <input id="packGdriveFolderId" placeholder="порожньо = vars.NOTEBOOKLM_GDRIVE_FOLDER_ID" />
+          </div>
+        </div>
+        <div class="row">
+          <button class="btn" id="btnRunPack">Запустити pack-to-gdrive.yml (Public)</button>
+          <button class="btn secondary" id="btnCopyPackCli">Копіювати gh CLI</button>
+        </div>
+        <pre class="code" id="packOutput"></pre>
+      </div>
+    </section>
+
+    <!-- TAB 2: CLOUD PATCH & ENCODING GATE -->
+    <section id="tab-gate" class="tab-section hidden">
+      <div class="panel">
+        <h2>Застосування патча зі смартфона (без копіпасту)</h2>
+        <p class="hint">
+          Встановіть Cockpit як PWA («Додати на головний екран») і передавайте <code>.py</code> / <code>.patch</code> через системне меню <strong>«Поділитися»</strong>, або оберіть файл напряму з <code>Downloads</code>.
+        </p>
+
+        <div class="row">
+          <label class="file-btn">
+            📂 Вибрати .py / .patch файл
+            <input type="file" id="patchFileInput" accept=".py,.patch,.diff,.txt" class="hidden" />
+          </label>
+          <button class="btn secondary" id="btnPasteClipboard">📋 Вставити з буфера</button>
+          <button class="btn secondary" id="btnSanitizePatch">🧹 Очистити мобільні символи</button>
+          <span id="patchEncBadge" class="badge">Очікує патч</span>
+        </div>
+
+        <div class="grid" style="margin-top:12px">
+          <div>
+            <label for="patchBranch">Робоча гілка у XAI-Medica/Remet (master/main заблоковані)</label>
+            <div style="display:flex; gap:6px">
+              <input id="patchBranch" value="fix/cp-work" />
+              <button class="btn secondary" id="btnNewSafeBranch" type="button" title="Згенерувати нову безпечну гілку" style="white-space:nowrap; padding:8px 10px">✨ Нова</button>
+            </div>
+          </div>
+          <div>
+            <label for="patchBaseBranch">Базова гілка (якщо робочої ще немає)</label>
+            <input id="patchBaseBranch" value="master" />
+          </div>
+          <div>
+            <label for="patchType">Формат патча</label>
+            <select id="patchType">
+              <option value="auto" selected>auto (.py або .diff)</option>
+              <option value="python">python (--repo .)</option>
+              <option value="diff">unified diff (git apply)</option>
+            </select>
+          </div>
+          <div>
+            <label for="patchBuildCfg">Перевірка ДО пушу у робочу гілку</label>
+            <select id="patchBuildCfg">
+              <option value="Debug_Remet" selected>Debug_Remet (збірка + C++/Py тести)</option>
+              <option value="Release_Remet">Release_Remet (збірка + Py тести)</option>
+              <option value="none">Лише Encoding Gate (без збірки)</option>
+            </select>
+          </div>
+          <div>
+            <label for="patchBuildPlat">Платформа</label>
+            <select id="patchBuildPlat">
+              <option value="x64" selected>x64</option>
+              <option value="Win32">Win32</option>
+              <option value="both">both (Win32 + x64)</option>
+            </select>
+          </div>
+          <div>
+            <label for="patchAutoSync">Після успіху оновити NotebookLM (delta)</label>
+            <select id="patchAutoSync">
+              <option value="true" selected>true (pack-to-gdrive delta)</option>
+              <option value="false">false</option>
+            </select>
+          </div>
+        </div>
+        <p class="hint">
+          🔒 <strong>Безпечний режим (verify-then-push):</strong> патч завантажується у тимчасову staging-гілку, перевіряється локально на раннері і пушиться у робочу гілку <strong>лише якщо всі перевірки пройшли</strong>. При помилці робоча гілка не змінюється, а звіт <code>LATEST_FEEDBACK.md</code> зберігається на приватний Google Drive.
+        </p>
+
+        <div style="margin-top:10px">
+          <label for="patchCommitMsg">Повідомлення коміту</label>
+          <input id="patchCommitMsg" value="fix(ci): apply patch from Remet Pipeline Cockpit" />
+        </div>
+
+        <div style="margin-top:10px">
+          <label for="patchContent">Вміст патча (автоматично заповнюється через Share / файл)</label>
+          <textarea id="patchContent" placeholder="Поділіться .py файлом зі Студії в Remet Cockpit або оберіть файл кнопкою вище..."></textarea>
+        </div>
+
+        <div class="row">
+          <button class="btn ok" id="btnApplyCloudPatch">🚀 Застосувати у гілку + Запустити CI (Public)</button>
+        </div>
+        <pre class="code" id="patchOutput"></pre>
+      </div>
+    </section>
+
+    <!-- TAB 3: BUILD & QA -->
+    <section id="tab-build" class="tab-section hidden">
+      <div class="panel">
+        <h2>Збірка та тести на Public Runner (build-and-test.yml)</h2>
+        <div class="grid">
+          <div>
+            <label for="buildSolution">Solution</label>
+            <select id="buildSolution">
+              <option value="Remet19.sln" selected>Remet19.sln</option>
+              <option value="Install.sln">Install.sln</option>
+            </select>
+          </div>
+          <div>
+            <label for="buildPlatform">Platform</label>
+            <select id="buildPlatform">
+              <option value="x64" selected>x64</option>
+              <option value="Win32">Win32</option>
+            </select>
+          </div>
+          <div>
+            <label for="buildConfig">Configuration</label>
+            <select id="buildConfig">
+              <option value="Debug_Remet" selected>Debug_Remet</option>
+              <option value="Release_Remet">Release_Remet</option>
+              <option value="Installer_Release">Installer_Release</option>
+            </select>
+          </div>
+          <div>
+            <label for="buildCppTests">C++ unit tests (Debug_Remet)</label>
+            <select id="buildCppTests">
+              <option value="true" selected>true</option>
+              <option value="false">false</option>
+            </select>
+          </div>
+        </div>
+        <div class="row">
+          <button class="btn" id="btnRunBuild">Запустити build-and-test.yml (Public)</button>
+          <button class="btn secondary" id="btnRunQaPkg">Зібрати QA-пакет (build-qa-package.yml)</button>
+          <button class="btn secondary" id="btnCopyBuildCli">Копіювати gh CLI</button>
+        </div>
+        <pre class="code" id="buildOutput"></pre>
+      </div>
+    </section>
+
+    <!-- TAB 4: PR / GIT -->
+    <section id="tab-refactor" class="tab-section hidden">
+      <div class="panel">
+        <h2>Створення Pull Request (з гілки патчів у master)</h2>
+        <div class="grid">
+          <div>
+            <label for="prBranch">Гілка змін (head)</label>
+            <input id="prBranch" value="fix/mobile-patch" />
+          </div>
+          <div>
+            <label for="prTitle">Заголовок PR</label>
+            <input id="prTitle" value="fix(qa): apply verified patches" />
+          </div>
+        </div>
+        <div style="margin-top:10px">
+          <label for="prBody">Опис PR</label>
+          <textarea id="prBody">- Застосовано через Public Runner
+- Пройдено check_encodings.py та run_unit_tests.py</textarea>
+        </div>
+        <div class="row">
+          <button class="btn ok" id="btnCreatePrApi">Створити PR через GitHub API</button>
+          <button class="btn secondary" id="btnGenPrCmd">Згенерувати gh CLI</button>
+        </div>
+        <pre class="code" id="prOutput"></pre>
+      </div>
+    </section>
+
+    <!-- TAB 5: SETTINGS & HISTORY -->
+    <section id="tab-settings" class="tab-section hidden">
+      <div class="panel">
+        <h2>Налаштування репозиторіїв (Public Runner + Private Code)</h2>
+        <div class="grid">
+          <div>
+            <label for="ghRepo">Private Code Repo (гілки та патчі)</label>
+            <input id="ghRepo" value="XAI-Medica/Remet" />
+          </div>
+          <div>
+            <label for="ghRef">Default Code Branch</label>
+            <input id="ghRef" value="master" />
+          </div>
+          <div>
+            <label for="ghRunnerRepo">Public CI Runner Repo (без ліміту хвилин)</label>
+            <input id="ghRunnerRepo" value="XAI-Medica/remet-ci-runner" />
+          </div>
+          <div>
+            <label for="ghRunnerRef">Public Runner Branch</label>
+            <input id="ghRunnerRef" value="main" />
+          </div>
+        </div>
+        <div style="margin-top:10px">
+          <label for="ghToken">GitHub PAT (для Private Repo + Public Runner workflow_dispatch)</label>
+          <input id="ghToken" type="password" placeholder="ghp_... або github_pat_..." />
+        </div>
+        <div class="row">
+          <button class="btn" id="btnSaveSettings">Зберегти налаштування</button>
+          <button class="btn secondary" id="btnRefreshRuns">Оновити статуси Public Runner</button>
+          <button class="btn secondary" id="btnShareLastRun">📤 Поділитися останнім статусом</button>
+        </div>
+      </div>
+
+      <div class="panel">
+        <h2>Останні запуски Public CI Runner</h2>
+        <ul class="log-list" id="runsList">
+          <li><span>Натисніть «Оновити статуси Public Runner».</span></li>
+        </ul>
+      </div>
+    </section>
+  </div>
+
+  <nav class="mobile-nav">
+    <button class="active" data-tab="pack">Pack</button>
+    <button data-tab="gate">Patch</button>
+    <button data-tab="build">Build</button>
+    <button data-tab="refactor">PR</button>
+    <button data-tab="settings">Runs</button>
+  </nav>
+
+  <script>
+    (function () {
+      if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
+        navigator.serviceWorker.register('./sw.js').catch(() => {});
+      }
+
+      const STORAGE_KEY = 'remet_cockpit_v2';
+      const state = Object.assign({
+        repo: 'XAI-Medica/Remet',
+        ref: 'master',
+        runnerRepo: 'XAI-Medica/remet-ci-runner',
+        runnerRef: 'main',
+        patchBranch: 'fix/cp-work',
+        patchBaseBranch: 'master',
+        token: '',
+        live: false,
+        lastRunText: ''
+      }, JSON.parse(localStorage.getItem(STORAGE_KEY) || '{}'));
+
+      const $ = (id) => document.getElementById(id);
+      const ghRepo = $('ghRepo');
+      const ghRef = $('ghRef');
+      const ghRunnerRepo = $('ghRunnerRepo');
+      const ghRunnerRef = $('ghRunnerRef');
+      const ghToken = $('ghToken');
+      const liveToggle = $('liveToggle');
+      const modeBadge = $('modeBadge');
+      const runnerBadge = $('runnerBadge');
+      const activeBranchBadge = $('activeBranchBadge');
+
+      function syncHeader() {
+        activeBranchBadge.textContent = 'branch: ' + (state.ref || 'master');
+        runnerBadge.textContent = 'runner: ' + (state.runnerRepo || 'remet-ci-runner');
+        liveToggle.checked = !!state.live;
+        if (state.live && state.token) {
+          modeBadge.textContent = 'Live GitHub API';
+          modeBadge.className = 'badge ok';
+        } else if (state.live) {
+          modeBadge.textContent = 'Live (потрібен PAT)';
+          modeBadge.className = 'badge err';
+        } else {
+          modeBadge.textContent = 'Demo / Dry-run';
+          modeBadge.className = 'badge warn';
+        }
+      }
+
+      ghRepo.value = state.repo;
+      ghRef.value = state.ref;
+      ghRunnerRepo.value = state.runnerRepo;
+      ghRunnerRef.value = state.runnerRef;
+      ghToken.value = state.token;
+      $('patchBranch').value = state.patchBranch || 'fix/cp-work';
+      $('patchBaseBranch').value = state.patchBaseBranch || state.ref || 'master';
+      $('prBranch').value = state.patchBranch || 'fix/cp-work';
+      syncHeader();
+
+      function saveState() {
+        state.repo = ghRepo.value.trim() || 'XAI-Medica/Remet';
+        state.ref = ghRef.value.trim() || 'master';
+        state.runnerRepo = ghRunnerRepo.value.trim() || 'XAI-Medica/remet-ci-runner';
+        state.runnerRef = ghRunnerRef.value.trim() || 'main';
+        state.patchBranch = $('patchBranch').value.trim() || 'fix/cp-work';
+        state.patchBaseBranch = $('patchBaseBranch').value.trim() || state.ref;
+        state.token = ghToken.value.trim();
+        state.live = liveToggle.checked;
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+        syncHeader();
+      }
+
+      const BRANCH_RE = /^(feat|fix|hotfix|refactor|hw|driver|docs|test|chore)\/[a-z0-9][a-z0-9._-]*$/;
+
+      $('btnNewSafeBranch').addEventListener('click', () => {
+        const d = new Date();
+        const pad = (n) => String(n).padStart(2, '0');
+        const stamp = `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}`;
+        const br = `fix/cp-${stamp}`;
+        $('patchBranch').value = br;
+        $('prBranch').value = br;
+        saveState();
+        $('patchOutput').textContent = `Згенеровано нову робочу гілку: ${br} (буде створено автоматично від ${$('patchBaseBranch').value.trim() || 'master'} лише після успішної перевірки).`;
+      });
+
+      liveToggle.addEventListener('change', saveState);
+      $('btnSaveSettings').addEventListener('click', () => { saveState(); refreshRuns(); });
+
+      function switchTab(tab) {
+        document.querySelectorAll('.tab-section').forEach((s) => s.classList.add('hidden'));
+        const target = $('tab-' + tab);
+        if (target) target.classList.remove('hidden');
+        document.querySelectorAll('[data-tab]').forEach((el) => {
+          el.classList.toggle('active', el.getAttribute('data-tab') === tab);
+        });
+      }
+
+      document.querySelectorAll('[data-tab]').forEach((el) => {
+        el.addEventListener('click', () => switchTab(el.getAttribute('data-tab')));
+      });
+
+      function utf8ToBase64(str) {
+        const bytes = new TextEncoder().encode(str);
+        let bin = '';
+        for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+        return btoa(bin);
+      }
+
+      function checkPatchEncoding() {
+        const txt = $('patchContent').value;
+        const badge = $('patchEncBadge');
+        if (!txt.trim()) {
+          badge.textContent = 'Очікує патч';
+          badge.className = 'badge';
+          return true;
+        }
+        const issues = [];
+        if (txt.includes('\ufffd')) issues.push('U+FFFD');
+        if (txt.startsWith('\ufeff')) issues.push('BOM');
+        if (/[\u201c\u201d\u2018\u2019\u00a0]/.test(txt)) issues.push('smart-quotes/NBSP');
+        if (issues.length) {
+          badge.textContent = 'Ризик кодування: ' + issues.join(', ');
+          badge.className = 'badge warn';
+          return false;
+        }
+        badge.textContent = `UTF-8 OK (${txt.length} chars)`;
+        badge.className = 'badge ok';
+        return true;
+      }
+
+      $('patchContent').addEventListener('input', checkPatchEncoding);
+
+      $('btnSanitizePatch').addEventListener('click', () => {
+        let t = $('patchContent').value;
+        t = t.replace(/^\ufeff/, '')
+             .replace(/[\u201c\u201d]/g, '"')
+             .replace(/[\u2018\u2019]/g, "'")
+             .replace(/\u00a0/g, ' ');
+        $('patchContent').value = t;
+        checkPatchEncoding();
+      });
+
+      $('patchFileInput').addEventListener('change', async (e) => {
+        const file = e.target.files?.[0];
+        if (!file) return;
+        const buf = await file.arrayBuffer();
+        let bytes = new Uint8Array(buf);
+        if (bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) {
+          bytes = bytes.subarray(3);
+        }
+        $('patchContent').value = new TextDecoder('utf-8', { fatal: false }).decode(bytes);
+        if (file.name.endsWith('.diff') || file.name.endsWith('.patch')) $('patchType').value = 'diff';
+        else if (file.name.endsWith('.py')) $('patchType').value = 'python';
+        checkPatchEncoding();
+      });
+
+      $('btnPasteClipboard').addEventListener('click', async () => {
+        try {
+          $('patchContent').value = await navigator.clipboard.readText();
+          checkPatchEncoding();
+        } catch (err) {
+          $('patchOutput').textContent = 'Браузер заблокував доступ до буфера — скористайтеся «Поділитися» або вибором файлу.';
+        }
+      });
+
+      async function loadSharedPayload() {
+        const params = new URLSearchParams(location.search);
+        if (params.get('shared') !== '1' || !('caches' in window)) return;
+        try {
+          const cache = await caches.open('remet-share-cache-v1');
+          const resp = await cache.match('/_shared_payload.json');
+          if (!resp) return;
+          const payload = await resp.json();
+          await cache.delete('/_shared_payload.json');
+          switchTab('gate');
+          const content = payload.fileContent || payload.text || payload.url || '';
+          $('patchContent').value = content;
+          if (payload.fileName && (payload.fileName.endsWith('.diff') || payload.fileName.endsWith('.patch'))) {
+            $('patchType').value = 'diff';
+          }
+          checkPatchEncoding();
+          $('patchOutput').textContent = payload.encodingWarning || `Отримано через Share: ${payload.fileName || 'текст'}`;
+        } catch (_) {}
+      }
+      loadSharedPayload();
+
+      function buildGhDispatchCmd(workflow, inputs) {
+        const flags = Object.entries(inputs).map(([k, v]) => `-f ${k}="${v}"`).join(' ');
+        return `gh workflow run ${workflow} --repo ${state.runnerRepo} --ref ${state.runnerRef} ${flags}`;
+      }
+
+      async function dispatchPublicRunner(workflow, inputs, outEl, stepEl) {
+        saveState();
+        const cli = buildGhDispatchCmd(workflow, inputs);
+        if (!state.live) {
+          outEl.textContent = `[DRY-RUN -> Public Runner]\n${cli}`;
+          if (stepEl) stepEl.classList.add('done');
+          return true;
+        }
+        if (!state.token) {
+          outEl.textContent = 'Помилка: вкажіть GitHub PAT на вкладці "GitHub & History".';
+          return false;
+        }
+        outEl.textContent = `Відправка ${workflow} на ${state.runnerRepo}@${state.runnerRef}...`;
+        try {
+          const res = await fetch(`https://api.github.com/repos/${state.runnerRepo}/actions/workflows/${workflow}/dispatches`, {
+            method: 'POST',
+            headers: {
+              'Authorization': `Bearer ${state.token}`,
+              'Accept': 'application/vnd.github+json',
+              'Content-Type': 'application/json'
+            },
+            body: JSON.stringify({ ref: state.runnerRef, inputs })
+          });
+          if (res.status === 204) {
+            outEl.textContent = `Запущено ${workflow} на Public Runner (${state.runnerRepo}). Перевірте вкладку "Runs".`;
+            if (stepEl) stepEl.classList.add('done');
+            return true;
+          }
+          outEl.textContent = `GitHub API ${res.status}: ${await res.text()}`;
+          return false;
+        } catch (err) {
+          outEl.textContent = `Помилка мережі: ${err.message}`;
+          return false;
+        }
+      }
+
+      async function stagePatchInThrowawayBranch(targetBranch, baseBranch, stagingBranch, filePath, contentText, outEl) {
+        const headers = {
+          'Authorization': `Bearer ${state.token}`,
+          'Accept': 'application/vnd.github+json',
+          'Content-Type': 'application/json'
+        };
+        const apiBase = `https://api.github.com/repos/${state.repo}`;
+
+        // 1. Resolve base SHA (prefer existing targetBranch, otherwise baseBranch)
+        let baseSha = null;
+        let refRes = await fetch(`${apiBase}/git/ref/heads/${encodeURIComponent(targetBranch)}`, { headers });
+        if (refRes.ok) {
+          baseSha = (await refRes.json()).object.sha;
+        } else {
+          const fallbackRes = await fetch(`${apiBase}/git/ref/heads/${encodeURIComponent(baseBranch)}`, { headers });
+          if (!fallbackRes.ok) throw new Error(`Не знайдено базову гілку ${baseBranch}: HTTP ${fallbackRes.status}`);
+          baseSha = (await fallbackRes.json()).object.sha;
+        }
+
+        // 2. Create or force-reset throwaway staging branch (keeps targetBranch 100% untouched)
+        const stageRefRes = await fetch(`${apiBase}/git/ref/heads/${encodeURIComponent(stagingBranch)}`, { headers });
+        if (stageRefRes.status === 404) {
+          outEl.textContent = `Створення тимчасової staging-гілки ${stagingBranch}...`;
+          const createRes = await fetch(`${apiBase}/git/refs`, {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({ ref: `refs/heads/${stagingBranch}`, sha: baseSha })
+          });
+          if (!createRes.ok) throw new Error(`Не вдалося створити staging-гілку: HTTP ${createRes.status}`);
+        } else if (stageRefRes.ok) {
+          await fetch(`${apiBase}/git/refs/heads/${encodeURIComponent(stagingBranch)}`, {
+            method: 'PATCH',
+            headers,
+            body: JSON.stringify({ sha: baseSha, force: true })
+          });
+        } else {
+          throw new Error(`Помилка перевірки staging-гілки: HTTP ${stageRefRes.status}`);
+        }
+
+        // 3. Check existing file SHA on staging branch if any
+        let fileSha = undefined;
+        const getFileRes = await fetch(`${apiBase}/contents/${filePath}?ref=${encodeURIComponent(stagingBranch)}`, { headers });
+        if (getFileRes.ok) {
+          fileSha = (await getFileRes.json()).sha;
+        }
+
+        // 4. Commit incoming patch as pure UTF-8 Base64 onto throwaway staging branch ONLY
+        outEl.textContent = `Запис ${filePath} у тимчасову гілку ${stagingBranch} (робоча гілка ${targetBranch} не змінюється до проходження перевірок)...`;
+        const putBody = {
+          message: `chore(ci): stage incoming patch for ${targetBranch}`,
+          content: utf8ToBase64(contentText),
+          branch: stagingBranch
+        };
+        if (fileSha) putBody.sha = fileSha;
+
+        const putRes = await fetch(`${apiBase}/contents/${filePath}`, {
+          method: 'PUT',
+          headers,
+          body: JSON.stringify(putBody)
+        });
+        if (!putRes.ok) throw new Error(`Помилка запису файлу у staging: HTTP ${putRes.status} ${await putRes.text()}`);
+      }
+
+      $('btnApplyCloudPatch').addEventListener('click', async () => {
+        saveState();
+        const content = $('patchContent').value;
+        const outEl = $('patchOutput');
+        if (!content.trim()) {
+          outEl.textContent = 'Спочатку передайте або оберіть файл патча.';
+          return;
+        }
+        if (content.includes('\ufffd')) {
+          outEl.textContent = 'ЗАБЛОКОВАНО: у тексті є символ пошкодженого кодування U+FFFD.';
+          return;
+        }
+        const branch = $('patchBranch').value.trim();
+        const baseBranch = $('patchBaseBranch').value.trim() || state.ref || 'master';
+        if (!branch || branch === 'master' || branch === 'main') {
+          outEl.textContent = 'ЗАБЛОКОВАНО: не можна застосовувати патчі напряму в master/main. Натисніть «✨ Нова» для створення безпечної робочої гілки.';
+          return;
+        }
+        if (!BRANCH_RE.test(branch)) {
+          outEl.textContent = `ЗАБЛОКОВАНО: назва гілки "${branch}" не відповідає формату <type>/<name> (feat|fix|hotfix|refactor|hw|driver|docs|test|chore).`;
+          return;
+        }
+
+        const safeSlug = branch.replace(/[^a-zA-Z0-9._-]/g, '-');
+        const stagingBranch = `ci/stage-${safeSlug}-${Date.now().toString(36)}`;
+        const ptype = $('patchType').value;
+        const patchFile = (ptype === 'diff') ? '.ci_incoming_patch.diff' : '.ci_incoming_patch.py';
+        const cfg = $('patchBuildCfg').value;
+        const inputs = {
+          branch,
+          base_branch: baseBranch,
+          staging_branch: stagingBranch,
+          patch_file: patchFile,
+          patch_type: ptype,
+          commit_message: $('patchCommitMsg').value.trim() || 'fix(ci): apply verified patch',
+          run_build: cfg === 'none' ? 'false' : 'true',
+          platform: $('patchBuildPlat').value,
+          configuration: cfg === 'none' ? 'Debug_Remet' : cfg,
+          auto_sync_notebook: $('patchAutoSync').value
+        };
+
+        if (!state.live) {
+          outEl.textContent = `[DRY-RUN — verify-then-push]\n1) Записати ${patchFile} (UTF-8 Base64) у тимчасову гілку ${stagingBranch} (робоча ${branch} чиста!)\n2) ${buildGhDispatchCmd('apply-patch-and-test.yml', inputs)}\n3) При успіху: push у ${branch} + видалення ${stagingBranch}. При помилці: ${branch} не змінюється, звіт у Google Drive (LATEST_FEEDBACK.md).`;
+          $('step-gate').classList.add('done');
+          return;
+        }
+        if (!state.token) {
+          outEl.textContent = 'Помилка: вкажіть GitHub PAT у вкладці "GitHub & History".';
+          switchTab('settings');
+          return;
+        }
+        try {
+          await stagePatchInThrowawayBranch(branch, baseBranch, stagingBranch, patchFile, content, outEl);
+          $('prBranch').value = branch;
+          await dispatchPublicRunner('apply-patch-and-test.yml', inputs, outEl, $('step-gate'));
+        } catch (err) {
+          outEl.textContent = `Помилка: ${err.message}`;
+        }
+      });
+
+      function getPackInputs() {
+        const inputs = {
+          branch: state.ref,
+          mode: $('packMode').value,
+          base_ref: $('packBaseRef').value.trim() || 'master'
+        };
+        const fid = $('packGdriveFolderId').value.trim();
+        if (fid) inputs.gdrive_folder_id = fid;
+        return inputs;
+      }
+      $('btnRunPack').addEventListener('click', () => {
+        dispatchPublicRunner('pack-to-gdrive.yml', getPackInputs(), $('packOutput'), $('step-pack'));
+      });
+      $('btnCopyPackCli').addEventListener('click', () => {
+        const cmd = buildGhDispatchCmd('pack-to-gdrive.yml', getPackInputs());
+        $('packOutput').textContent = cmd;
+        navigator.clipboard?.writeText(cmd);
+      });
+
+      $('btnRunBuild').addEventListener('click', () => {
+        dispatchPublicRunner('build-and-test.yml', {
+          branch: state.ref,
+          solution: $('buildSolution').value,
+          platform: $('buildPlatform').value,
+          configuration: $('buildConfig').value,
+          run_cpp_tests: $('buildCppTests').value
+        }, $('buildOutput'), $('step-build'));
+      });
+      $('btnRunQaPkg').addEventListener('click', () => {
+        dispatchPublicRunner('build-qa-package.yml', { branch: state.ref }, $('buildOutput'), $('step-build'));
+      });
+      $('btnCopyBuildCli').addEventListener('click', () => {
+        const cmd = buildGhDispatchCmd('build-and-test.yml', {
+          branch: state.ref,
+          solution: $('buildSolution').value,
+          platform: $('buildPlatform').value,
+          configuration: $('buildConfig').value
+        });
+        $('buildOutput').textContent = cmd;
+        navigator.clipboard?.writeText(cmd);
+      });
+
+      $('btnCreatePrApi').addEventListener('click', async () => {
+        saveState();
+        const br = $('prBranch').value.trim();
+        const title = $('prTitle').value.trim();
+        const body = $('prBody').value.trim();
+        const outEl = $('prOutput');
+        if (!state.live || !state.token) {
+          outEl.textContent = `gh pr create --repo ${state.repo} --base ${state.ref} --head ${br} --title "${title}"`;
+          return;
+        }
+        try {
+          const res = await fetch(`https://api.github.com/repos/${state.repo}/pulls`, {
+            method: 'POST',
+            headers: {
+              'Authorization': `Bearer ${state.token}`,
+              'Accept': 'application/vnd.github+json',
+              'Content-Type': 'application/json'
+            },
+            body: JSON.stringify({ title, head: br, base: state.ref, body })
+          });
+          const data = await res.json();
+          outEl.textContent = res.ok ? `PR створено: ${data.html_url}` : `HTTP ${res.status}: ${JSON.stringify(data)}`;
+        } catch (err) {
+          outEl.textContent = `Помилка: ${err.message}`;
+        }
+      });
+
+      $('btnGenPrCmd').addEventListener('click', () => {
+        const br = $('prBranch').value.trim();
+        const title = $('prTitle').value.trim();
+        $('prOutput').textContent = `gh pr create --repo ${state.repo} --base ${state.ref} --head ${br} --title "${title}"`;
+      });
+
+      async function refreshRuns() {
+        saveState();
+        const ul = $('runsList');
+        if (!state.live || !state.token) {
+          ul.innerHTML = '<li><span>Demo-режим: увімкніть "Live GitHub API" та вкажіть PAT.</span></li>';
+          return;
+        }
+        ul.innerHTML = '<li><span>Завантаження з Public Runner...</span></li>';
+        try {
+          const res = await fetch(`https://api.github.com/repos/${state.runnerRepo}/actions/runs?per_page=8`, {
+            headers: { 'Authorization': `Bearer ${state.token}`, 'Accept': 'application/vnd.github+json' }
+          });
+          const data = await res.json();
+          const runs = data.workflow_runs || [];
+          if (!runs.length) {
+            ul.innerHTML = '<li><span>Запусків на Public Runner не знайдено.</span></li>';
+            return;
+          }
+          state.lastRunText = `${runs[0].name}: ${runs[0].conclusion || runs[0].status} — ${runs[0].html_url}`;
+          ul.innerHTML = runs.map((r) => {
+            const cls = r.conclusion === 'success' ? 'ok' : (r.conclusion === 'failure' ? 'err' : 'warn');
+            const status = r.conclusion || r.status;
+            return `<li><span><strong>${r.name}</strong></span><span><span class="badge ${cls}">${status}</span> <a href="${r.html_url}" target="_blank" rel="noopener">Логи</a></span></li>`;
+          }).join('');
+        } catch (err) {
+          ul.innerHTML = `<li><span>Помилка: ${err.message}</span></li>`;
+        }
+      }
+
+      $('btnRefreshRuns').addEventListener('click', refreshRuns);
+      $('btnShareLastRun').addEventListener('click', async () => {
+        const text = state.lastRunText || `Remet Public Runner: https://github.com/${state.runnerRepo}/actions`;
+        if (navigator.share) {
+          try { await navigator.share({ title: 'Remet CI Status', text }); } catch (_) {}
+        } else {
+          navigator.clipboard?.writeText(text);
+          alert('Web Share недоступний на цьому пристрої — скопійовано в буфер.');
+        }
+      });
+    })();
+  </script>
+</body>
+</html>

@@ -2,5 +2,7 @@
 *
 !/.github/
 !/.github/**
+!/docs/
+!/docs/**
 !/README.md
 !/.gitignore
