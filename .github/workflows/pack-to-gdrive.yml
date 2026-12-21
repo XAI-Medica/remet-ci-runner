@@ -114,7 +114,7 @@ jobs:
           : > /tmp/rclone_live.log
           rm -f /tmp/tg_alert.txt
 
-          # 1. Consolidate ALL base files into strict-size .txt packs (<=270 packs, strict UTF-8 byte & char & token caps) + 00_PACK_INDEX.txt
+          # 1. Consolidate ALL base files into <=272 strict-size .txt packs + 00_PACK_INDEX.txt
           if [ -d "/tmp/out_gdrive/base" ]; then
             rm -rf /tmp/out_gdrive/base_txt
             python3 - <<'PYEOF'
@@ -127,81 +127,98 @@ jobs:
           dst_dir = Path("/tmp/out_gdrive/base_txt")
           dst_dir.mkdir(parents=True, exist_ok=True)
 
-          files = sorted(src_dir.glob("*.md"))
-          total_bytes = sum(f.stat().st_size for f in files)
-
-          # Target ~265-270 packs so everything fits in 1 notebook (<300 sources) with strict size control
-          TARGET_PACKS = 265
-          MAX_BYTES = max(250_000, min(355_000, math.ceil(total_bytes / TARGET_PACKS) + 8_000))
-          MAX_CHARS = MAX_BYTES
-          MAX_WORDS = 55_000
           WORD_RE = re.compile(r"\w+")
+          files = sorted(src_dir.glob("*.md"))
 
-          part_idx = 1
-          buf = []
-          cur_bytes = 0
-          cur_chars = 0
-          cur_words = 0
-          pack_contents = []
-          current_sources = []
+          loaded = []
+          total_bytes = 0
+          total_words = 0
+          for f in files:
+              content = f.read_text(encoding="utf-8", errors="replace").replace("\x00", "")
+              chunk = f"\n\n=== SOURCE: {f.stem} ===\n{content}"
+              c_bytes = len(chunk.encode("utf-8"))
+              c_words = len(WORD_RE.findall(chunk))
+              loaded.append((f.stem, chunk, c_bytes, len(chunk), c_words))
+              total_bytes += c_bytes
+              total_words += c_words
 
-          def flush(idx, chunks, sources, nbytes, nchars, nwords):
-              if chunks:
-                  pack_name = f"00_BASE_pack{idx:03d}.txt"
-                  (dst_dir / pack_name).write_text("".join(chunks), encoding="utf-8")
-                  pack_contents.append((pack_name, nbytes, nchars, nwords, list(sources)))
-                  return idx + 1, [], 0, 0, 0, []
-              return idx, chunks, 0, 0, 0, []
+          TARGET_PACKS = 265
+          MAX_PACKS_HARD = 272
+          max_bytes = max(250_000, math.ceil(total_bytes / TARGET_PACKS) + 12_000)
+          max_chars = max_bytes
+          max_words = max(50_000, math.ceil(total_words / TARGET_PACKS) + 3_000)
 
           def module_name(stem: str) -> str:
               m = re.match(r"^(\d{2}_(?:IO_EDF|RC_TPL|[A-Z0-9]+))", stem)
               return m.group(1) if m else stem.split("_part")[0]
 
-          def add_piece(piece_str, source_stem):
-              global part_idx, buf, cur_bytes, cur_chars, cur_words, current_sources
-              pb = len(piece_str.encode("utf-8"))
-              pc = len(piece_str)
-              pw = len(WORD_RE.findall(piece_str))
-              if (cur_bytes + pb > MAX_BYTES or cur_chars + pc > MAX_CHARS or cur_words + pw > MAX_WORDS) and buf:
-                  part_idx, buf, cur_bytes, cur_chars, cur_words, current_sources = flush(
-                      part_idx, buf, current_sources, cur_bytes, cur_chars, cur_words
-                  )
-              buf.append(piece_str)
-              cur_bytes += pb
-              cur_chars += pc
-              cur_words += pw
-              if source_stem not in current_sources:
-                  current_sources.append(source_stem)
+          def run_pack(lim_bytes, lim_chars, lim_words):
+              for old in dst_dir.glob("*.txt"):
+                  old.unlink()
+              part_idx = 1
+              buf = []
+              cur_bytes = 0
+              cur_chars = 0
+              cur_words = 0
+              pack_contents = []
+              current_sources = []
 
-          for f in files:
-              content = f.read_text(encoding="utf-8", errors="replace").replace("\x00", "")
-              chunk = f"\n\n=== SOURCE: {f.stem} ===\n{content}"
-              c_bytes = len(chunk.encode("utf-8"))
-              c_chars = len(chunk)
-              c_words = len(WORD_RE.findall(chunk))
+              def flush():
+                  nonlocal part_idx, buf, cur_bytes, cur_chars, cur_words, current_sources
+                  if buf:
+                      pack_name = f"00_BASE_pack{part_idx:03d}.txt"
+                      (dst_dir / pack_name).write_text("".join(buf), encoding="utf-8")
+                      pack_contents.append((pack_name, cur_bytes, cur_chars, cur_words, list(current_sources)))
+                      part_idx += 1
+                      buf = []
+                      cur_bytes = 0
+                      cur_chars = 0
+                      cur_words = 0
+                      current_sources = []
 
-              if c_bytes <= MAX_BYTES and c_chars <= MAX_CHARS and c_words <= MAX_WORDS:
-                  if (cur_bytes + c_bytes > MAX_BYTES or cur_chars + c_chars > MAX_CHARS or cur_words + c_words > MAX_WORDS) and buf:
-                      part_idx, buf, cur_bytes, cur_chars, cur_words, current_sources = flush(
-                          part_idx, buf, current_sources, cur_bytes, cur_chars, cur_words
-                      )
-                  piece = chunk.lstrip("\n") if not buf else chunk
-                  add_piece(piece, f.stem)
-              else:
-                  part_idx, buf, cur_bytes, cur_chars, cur_words, current_sources = flush(
-                      part_idx, buf, current_sources, cur_bytes, cur_chars, cur_words
-                  )
-                  for line in chunk.splitlines(keepends=True):
-                      lb = len(line.encode("utf-8"))
-                      if lb > MAX_BYTES:
-                          # Split abnormally long single lines safely on char boundaries
-                          step = max(50_000, MAX_CHARS // 4)
-                          for i in range(0, len(line), step):
-                              add_piece(line[i:i + step], f.stem)
-                      else:
-                          add_piece(line, f.stem)
+              def add_piece(piece_str, source_stem):
+                  nonlocal cur_bytes, cur_chars, cur_words
+                  pb = len(piece_str.encode("utf-8"))
+                  pc = len(piece_str)
+                  pw = len(WORD_RE.findall(piece_str))
+                  if (cur_bytes + pb > lim_bytes or cur_chars + pc > lim_chars or cur_words + pw > lim_words) and buf:
+                      flush()
+                  if not buf:
+                      piece_str = piece_str.lstrip("\n")
+                      pb = len(piece_str.encode("utf-8"))
+                      pc = len(piece_str)
+                      pw = len(WORD_RE.findall(piece_str))
+                  buf.append(piece_str)
+                  cur_bytes += pb
+                  cur_chars += pc
+                  cur_words += pw
+                  if source_stem not in current_sources:
+                      current_sources.append(source_stem)
 
-          flush(part_idx, buf, current_sources, cur_bytes, cur_chars, cur_words)
+              for stem, chunk, c_bytes, c_chars, c_words in loaded:
+                  if c_bytes <= lim_bytes and c_chars <= lim_chars and c_words <= lim_words:
+                      add_piece(chunk, stem)
+                  else:
+                      for line in chunk.splitlines(keepends=True):
+                          lb = len(line.encode("utf-8"))
+                          lw = len(WORD_RE.findall(line))
+                          if lb > lim_bytes or len(line) > lim_chars or lw > lim_words:
+                              step = max(40_000, lim_chars // 4)
+                              for i in range(0, len(line), step):
+                                  add_piece(line[i:i + step], stem)
+                          else:
+                              add_piece(line, stem)
+
+              flush()
+              return pack_contents
+
+          while True:
+              pack_contents = run_pack(max_bytes, max_chars, max_words)
+              if len(pack_contents) <= MAX_PACKS_HARD:
+                  break
+              max_bytes = int(max_bytes * 1.08)
+              max_chars = int(max_chars * 1.08)
+              max_words = int(max_words * 1.08)
 
           module_to_packs = defaultdict(list)
           for pack_name, _, _, _, sources in pack_contents:
@@ -214,7 +231,7 @@ jobs:
           idx_lines = [
               "# 00_PACK_INDEX — Навігатор кодової бази Remet",
               "",
-              f"Усього пакетів: {len(pack_contents)} (суворий ліміт: до {MAX_BYTES:,} байт / {MAX_CHARS:,} символів / {MAX_WORDS:,} токенів у кожному .txt).",
+              f"Усього пакетів: {len(pack_contents)} (суворий ліміт: до {max_bytes:,} байт / {max_chars:,} символів / {max_words:,} токенів у кожному .txt).",
               "Актуальні правки робочої гілки (git diff та змінені файли) знаходяться в Google-документі 00_LIVE_CHANGES (автосинхронізується).",
               "",
               "## Де шукати модулі (Модуль -> Пакети)",
@@ -231,10 +248,10 @@ jobs:
               m_text = manifest.read_text(encoding="utf-8", errors="replace").replace("\x00", "")
               idx_lines.extend(["", "## 00_MANIFEST", m_text[:100_000]])
 
-          (dst_dir / "00_PACK_INDEX.txt").write_text("\n".join(idx_lines)[:MAX_CHARS], encoding="utf-8")
-          print(f"Generated {len(pack_contents)} base .txt packs (MAX_BYTES={MAX_BYTES:,}, MAX_WORDS={MAX_WORDS:,})")
+          (dst_dir / "00_PACK_INDEX.txt").write_text("\n".join(idx_lines)[:max_chars], encoding="utf-8")
+          print(f"Generated {len(pack_contents)} base .txt packs (max_bytes={max_bytes:,}, max_words={max_words:,})")
           PYEOF
-            rclone copy /tmp/out_gdrive/base_txt "${DEST_ROOT}/base" "${ROOT_FLAGS[@]}" --transfers 4 --checkers 8 --tpslimit 8 --retries 1 --verbose 2>&1 | tee /tmp/rclone_base.log || BASE_RC=$?
+            rclone sync /tmp/out_gdrive/base_txt "${DEST_ROOT}/base" "${ROOT_FLAGS[@]}" --transfers 4 --checkers 8 --tpslimit 8 --retries 1 --verbose 2>&1 | tee /tmp/rclone_base.log || BASE_RC=$?
           fi
 
           # 2. Check alerts & prepend warning banner to 00_LIVE_CHANGES if needed
