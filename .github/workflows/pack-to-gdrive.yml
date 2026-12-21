@@ -1,0 +1,134 @@
+name: Pack NotebookLM to Google Drive (Public Runner)
+
+on:
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: 'Branch in private repo'
+        required: true
+        default: 'master'
+      mode:
+        description: 'Pack mode (delta, full, or both)'
+        required: true
+        type: choice
+        options:
+          - delta
+          - full
+          - both
+        default: 'delta'
+      base_ref:
+        description: 'Base branch for delta diff'
+        required: false
+        default: 'master'
+      gdrive_folder_id:
+        description: 'Optional Google Drive root folder ID (defaults to vars.NOTEBOOKLM_GDRIVE_FOLDER_ID)'
+        required: false
+        default: ''
+  repository_dispatch:
+    types: [pack-to-gdrive]
+
+concurrency:
+  group: pack-to-gdrive-${{ inputs.branch || github.event.client_payload.branch || 'master' }}
+  cancel-in-progress: true
+
+jobs:
+  pack-to-gdrive:
+    runs-on: ubuntu-latest
+    env:
+      TARGET_BRANCH: ${{ inputs.branch || github.event.client_payload.branch || 'master' }}
+      PACK_MODE: ${{ inputs.mode || github.event.client_payload.mode || 'delta' }}
+      BASE_REF: ${{ inputs.base_ref || github.event.client_payload.base_ref || 'master' }}
+      GDRIVE_FOLDER_ID: ${{ inputs.gdrive_folder_id || vars.NOTEBOOKLM_GDRIVE_FOLDER_ID || '' }}
+      PRIVATE_REPO: "XAI-Medica/Remet"
+    steps:
+      - name: Validate Secrets
+        shell: bash
+        run: |
+          if [ -z "${{ secrets.PRIVATE_REPO_TOKEN }}" ]; then
+            echo "ERROR: PRIVATE_REPO_TOKEN is not set!"
+            exit 1
+          fi
+          if [ -z "${{ secrets.RCLONE_REMOTE_CONFIG_B64 }}" ]; then
+            echo "ERROR: RCLONE_REMOTE_CONFIG_B64 is not set!"
+            exit 1
+          fi
+
+      - name: Checkout Private Repository
+        uses: actions/checkout@v5
+        with:
+          repository: XAI-Medica/Remet
+          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          ref: ${{ env.TARGET_BRANCH }}
+          fetch-depth: 0
+          lfs: false
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Build 00_LIVE_CHANGES (Delta)
+        if: env.PACK_MODE == 'delta' || env.PACK_MODE == 'both'
+        shell: bash
+        run: |
+          git fetch origin "${{ env.BASE_REF }}" --depth=20 || true
+          python3 scripts/build_live_changes_doc.py \
+            --repo . \
+            --base-ref "${{ env.BASE_REF }}" \
+            --branch "${{ env.TARGET_BRANCH }}" \
+            --out-md ./out_gdrive/00_LIVE_CHANGES.md \
+            --out-txt ./out_gdrive/00_LIVE_CHANGES.txt
+
+      - name: Build Full Base Pack (In-Place Update)
+        if: env.PACK_MODE == 'full' || env.PACK_MODE == 'both'
+        shell: bash
+        run: |
+          mkdir -p ./out_gdrive/base
+          python3 pack_remet_for_notebooklm.py . \
+            -o ./out_gdrive/base \
+            --max-sources 280
+
+      - name: Install & Configure rclone
+        shell: bash
+        run: |
+          curl -fsSL https://rclone.org/install.sh | sudo bash
+          mkdir -p ~/.config/rclone
+          echo "${{ secrets.RCLONE_REMOTE_CONFIG_B64 }}" | base64 -d > ~/.config/rclone/rclone.conf
+          chmod 600 ~/.config/rclone/rclone.conf
+
+      - name: Upload In-Place to Google Drive (Preserves fileId for Auto-Sync)
+        shell: bash
+        run: |
+          ROOT_FLAGS=()
+          if [ -n "$GDRIVE_FOLDER_ID" ]; then
+            DEST_ROOT="gdrive:"
+            ROOT_FLAGS=(--drive-root-folder-id "$GDRIVE_FOLDER_ID")
+          else
+            DEST_ROOT="gdrive:NotebookLM_Remet"
+          fi
+
+          # 1. Update live delta doc in-place (both .md and Google Doc format)
+          if [ -f "./out_gdrive/00_LIVE_CHANGES.md" ]; then
+            rclone copyto ./out_gdrive/00_LIVE_CHANGES.md "${DEST_ROOT}/00_LIVE_CHANGES.md" "${ROOT_FLAGS[@]}" --verbose
+            rclone copyto ./out_gdrive/00_LIVE_CHANGES.txt "${DEST_ROOT}/00_LIVE_CHANGES" "${ROOT_FLAGS[@]}" --drive-import-formats txt --verbose || true
+          fi
+
+          # 2. Update base packs in-place (copy WITHOUT delete so existing fileIds stay valid)
+          if [ -d "./out_gdrive/base" ]; then
+            rclone copy ./out_gdrive/base "${DEST_ROOT}/base" "${ROOT_FLAGS[@]}" --transfers 4 --checkers 8 --verbose
+          fi
+
+      - name: Summary
+        shell: bash
+        run: |
+          {
+            echo "### NotebookLM Auto-Pack -> Google Drive"
+            echo "- Branch: \`${{ env.TARGET_BRANCH }}\` | Mode: \`${{ env.PACK_MODE }}\`"
+            echo "- Files synced in-place (existing Google Drive \`fileId\`s preserved)."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Cleanup Secrets & Source Code
+        if: always()
+        shell: bash
+        run: |
+          rm -rf ./out_gdrive ~/.config/rclone/rclone.conf * || true
