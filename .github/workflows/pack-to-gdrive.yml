@@ -96,7 +96,7 @@ jobs:
           echo "${{ secrets.RCLONE_REMOTE_CONFIG_B64 }}" | base64 -d > ~/.config/rclone/rclone.conf
           chmod 600 ~/.config/rclone/rclone.conf
 
-      - name: Upload In-Place to Google Drive (Base as .md, Live Changes as Google Doc)
+      - name: Upload In-Place to Google Drive (Preserves fileId for Auto-Sync)
         shell: bash
         run: |
           set -o pipefail
@@ -114,7 +114,7 @@ jobs:
           : > /tmp/rclone_live.log
           rm -f /tmp/tg_alert.txt
 
-          # 1. Consolidate base packs into large .md files (<=3.2M chars / <=400k words) + 00_PACK_INDEX.md
+          # 1. Consolidate base packs into safe .md files (<=1.2M chars AND <=150k whitespace words) + 00_PACK_INDEX.md
           if [ -d "/tmp/out_gdrive/base" ]; then
             rm -rf /tmp/out_gdrive/base_md
             python3 - <<'PYEOF'
@@ -125,8 +125,8 @@ jobs:
           src_dir = Path("/tmp/out_gdrive/base")
           dst_dir = Path("/tmp/out_gdrive/base_md")
           dst_dir.mkdir(parents=True, exist_ok=True)
-          MAX_CHARS = 3_200_000
-          MAX_WORDS = 400_000
+          MAX_CHARS = 1_200_000
+          MAX_WORDS = 150_000
 
           part_idx = 1
           buf = []
@@ -137,8 +137,8 @@ jobs:
 
           def flush(idx, chunks, sources, length, words):
               if chunks:
-                  pack_name = f"00_BASE_pack{idx:03d}"
-                  (dst_dir / f"{pack_name}.md").write_text("".join(chunks), encoding="utf-8")
+                  pack_name = f"00_BASE_pack{idx:03d}.md"
+                  (dst_dir / pack_name).write_text("".join(chunks), encoding="utf-8")
                   pack_contents.append((pack_name, length, words, list(sources)))
                   return idx + 1, [], 0, 0, []
               return idx, chunks, 0, 0, []
@@ -159,7 +159,7 @@ jobs:
                   piece = chunk.lstrip("\n") if not buf else chunk
                   buf.append(piece)
                   cur_len += len(piece)
-                  cur_words += len(piece.split())
+                  cur_words += chunk_words
                   current_sources.append(f.stem)
               else:
                   part_idx, buf, cur_len, cur_words, current_sources = flush(
@@ -181,10 +181,11 @@ jobs:
 
           module_to_packs = defaultdict(list)
           for pack_name, _, _, sources in pack_contents:
+              short_name = pack_name[:-3]
               for s in sources:
                   mod = module_name(s)
-                  if pack_name not in module_to_packs[mod]:
-                      module_to_packs[mod].append(pack_name)
+                  if short_name not in module_to_packs[mod]:
+                      module_to_packs[mod].append(short_name)
 
           idx_lines = [
               "# 00_PACK_INDEX — Навігатор кодової бази Remet",
@@ -199,16 +200,16 @@ jobs:
 
           idx_lines.extend(["", "## Зміст кожного пакета"])
           for pack_name, length, words, sources in pack_contents:
-              idx_lines.append(f"- {pack_name}.md ({length:,} chars, {words:,} words): {', '.join(sources)}")
+              idx_lines.append(f"- {pack_name} ({length:,} chars, {words:,} words): {', '.join(sources)}")
 
           manifest = src_dir / "00_MANIFEST.md"
           if manifest.exists():
               m_text = manifest.read_text(encoding="utf-8", errors="replace").replace("\x00", "")
-              idx_lines.extend(["", "## 00_MANIFEST", m_text[:500_000]])
+              idx_lines.extend(["", "## 00_MANIFEST", m_text[:300_000]])
 
           (dst_dir / "00_PACK_INDEX.md").write_text("\n".join(idx_lines)[:MAX_CHARS], encoding="utf-8")
           PYEOF
-            rclone copy /tmp/out_gdrive/base_md "${DEST_ROOT}/base" "${ROOT_FLAGS[@]}" --transfers 4 --checkers 8 --tpslimit 8 --retries 2 --verbose 2>&1 | tee /tmp/rclone_base.log || BASE_RC=$?
+            rclone copy /tmp/out_gdrive/base_md "${DEST_ROOT}/base" "${ROOT_FLAGS[@]}" --transfers 4 --checkers 8 --tpslimit 8 --retries 1 --verbose 2>&1 | tee /tmp/rclone_base.log || BASE_RC=$?
           fi
 
           # 2. Check alerts & prepend warning banner to 00_LIVE_CHANGES if needed
@@ -218,8 +219,7 @@ jobs:
 
           base_rc = ${BASE_RC}
           base_log = Path("/tmp/rclone_base.log").read_text(encoding="utf-8", errors="replace")
-          new_files = re.findall(r"INFO\s+:\s+([^:\n]+\.md): Copied \(new\)", base_log)
-          updated_files = re.findall(r"INFO\s+:\s+([^:\n]+\.md): Copied \(replaced existing\)", base_log)
+          new_files = re.findall(r"INFO\s+:\s+([^:\n]+\.md): Copied \((?:new|replaced existing)\)", base_log)
 
           live_txt = Path("/tmp/out_gdrive/00_LIVE_CHANGES.txt")
           live_md = Path("/tmp/out_gdrive/00_LIVE_CHANGES.md")
@@ -228,15 +228,11 @@ jobs:
           warnings = []
           if base_rc != 0:
               warnings.append("Помилка оновлення base/ на Google Диску — перевірте логи GitHub Actions.")
-          if new_files or updated_files:
-              warnings.append(
-                  f"Базу .md у base/ оновлено (нових: {len(new_files)}, змінених: {len(updated_files)}). "
-                  "Оскільки .md не автосинхронізуються, оновіть файли base/ у Gemini Notebook."
-              )
+          if new_files:
+              preview = ", ".join(new_files[:15]) + ("..." if len(new_files) > 15 else "")
+              warnings.append(f"У base/ з'явилися нові або оновлені .md файли ({len(new_files)}): {preview} — оновіть їх у Gemini Notebook (drag-and-drop).")
           if live_len >= 750_000:
-              warnings.append(
-                  f"Розмір 00_LIVE_CHANGES ({live_len:,} символів) наближається до ліміту Google Docs — пора змерджити гілку в master або оновити base/."
-              )
+              warnings.append(f"Розмір 00_LIVE_CHANGES ({live_len:,} символів) наближається до ліміту Google Docs — пора змерджити гілку в master або оновити base/.")
 
           if warnings:
               Path("/tmp/tg_alert.txt").write_text("\n".join(f"- {w}" for w in warnings), encoding="utf-8")
@@ -251,7 +247,7 @@ jobs:
                       p.write_text(banner + p.read_text(encoding="utf-8", errors="replace"), encoding="utf-8")
           PYEOF
 
-          # 3. Upload 00_LIVE_CHANGES as Google Doc (auto-synced) and .md
+          # 3. Upload 00_LIVE_CHANGES as Google Doc (auto-synced) + .md backup
           if [ -f "/tmp/out_gdrive/00_LIVE_CHANGES.md" ]; then
             rclone copyto /tmp/out_gdrive/00_LIVE_CHANGES.md "${DEST_ROOT}/00_LIVE_CHANGES.md" "${ROOT_FLAGS[@]}" --verbose 2>&1 | tee -a /tmp/rclone_live.log || LIVE_RC=$?
             RCLONE_DRIVE_EXPORT_FORMATS=txt rclone copy /tmp/out_gdrive/00_LIVE_CHANGES.txt "${DEST_ROOT}/" "${ROOT_FLAGS[@]}" --drive-import-formats txt --drive-export-formats txt --verbose 2>&1 | tee -a /tmp/rclone_live.log || LIVE_RC=$?
@@ -261,7 +257,7 @@ jobs:
             exit 1
           fi
 
-      - name: Notify Telegram (Errors, Base Updates, or Size Limit)
+      - name: Notify Telegram (Errors, New Base Files, or Size Limit)
         if: always()
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
