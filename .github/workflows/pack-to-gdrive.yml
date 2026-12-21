@@ -110,7 +110,7 @@ jobs:
           # 1. Update live delta doc in-place (both .md and Google Doc format)
           if [ -f "./out_gdrive/00_LIVE_CHANGES.md" ]; then
             rclone copyto ./out_gdrive/00_LIVE_CHANGES.md "${DEST_ROOT}/00_LIVE_CHANGES.md" "${ROOT_FLAGS[@]}" --verbose
-            rclone copy ./out_gdrive/00_LIVE_CHANGES.txt "${DEST_ROOT}/" "${ROOT_FLAGS[@]}" --drive-import-formats txt --verbose
+            RCLONE_DRIVE_EXPORT_FORMATS=txt rclone copy ./out_gdrive/00_LIVE_CHANGES.txt "${DEST_ROOT}/" "${ROOT_FLAGS[@]}" --drive-import-formats txt --drive-export-formats txt --verbose
           fi
 
           # 2. Update base packs in-place (copy WITHOUT delete so existing fileIds stay valid)
