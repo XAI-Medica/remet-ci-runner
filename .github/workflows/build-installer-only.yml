@@ -7,6 +7,10 @@ on:
         description: 'Branch in private repo'
         required: true
         default: 'master'
+      auto_stamp_version:
+        description: 'Automatically stamp a monotonic 4th version digit across C++ headers and WiX includes'
+        type: boolean
+        default: true
   repository_dispatch:
     types: [build-installer-only]
 
@@ -56,6 +60,13 @@ jobs:
 
       - name: Restore NuGet Packages
         run: nuget restore Remet19.sln
+
+      - name: Stamp Monotonic Build Version (4th Digit)
+        if: inputs.auto_stamp_version != false && hashFiles('scripts/stamp_build_version.py') != ''
+        shell: pwsh
+        run: |
+          python scripts/stamp_build_version.py --auto
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       # Build releases so Installer has binaries
       - name: Build Release Binaries

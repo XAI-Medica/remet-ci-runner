@@ -27,6 +27,10 @@ on:
         description: 'Upload Installer and Debug to Google Drive'
         type: boolean
         default: true
+      auto_stamp_version:
+        description: 'Automatically stamp a monotonic 4th version digit across C++ headers and WiX includes'
+        type: boolean
+        default: true
   repository_dispatch:
     types: [build-package]
 
@@ -118,6 +122,13 @@ jobs:
 
       - name: Restore NuGet Packages
         run: nuget restore Remet19.sln
+
+      - name: Stamp Monotonic Build Version (4th Digit)
+        if: inputs.auto_stamp_version != false && hashFiles('scripts/stamp_build_version.py') != ''
+        shell: pwsh
+        run: |
+          python scripts/stamp_build_version.py --auto
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       # -----------------------------------------------------------------------
       # Debug Build (debug_remet Win32 & debug_remet x64 only)
