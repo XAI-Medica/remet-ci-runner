@@ -263,7 +263,7 @@ jobs:
           base_log = Path("/tmp/rclone_base.log").read_text(encoding="utf-8", errors="replace")
           new_files = re.findall(r"INFO\s+:\s+([^:\n]+\.txt): Copied \((?:new|replaced existing)\)", base_log)
 
-          live_txt = Path("/tmp/out_gdrive/00_LIVE_CHANGES.txt")
+          live_txt = Path("/tmp/out_gdrive/00_LIVE_CHANGES_part03.txt")
           live_md = Path("/tmp/out_gdrive/00_LIVE_CHANGES.md")
           live_len = len(live_txt.read_text(encoding="utf-8", errors="replace")) if live_txt.exists() else 0
 
@@ -274,7 +274,7 @@ jobs:
               preview = ", ".join(new_files[:15]) + ("..." if len(new_files) > 15 else "")
               warnings.append(f"У base/ з'явилися нові або оновлені .txt файли ({len(new_files)}): {preview} — оновіть їх у Gemini Notebook (drag-and-drop).")
           if live_len >= 750_000:
-              warnings.append(f"Розмір 00_LIVE_CHANGES ({live_len:,} символів) наближається до ліміту Google Docs — пора змерджити гілку в master або оновити base/.")
+              warnings.append(f"Розмір 00_LIVE_CHANGES_part03 ({live_len:,} символів) наближається до ліміту Google Docs — пора змерджити гілку в master або оновити base/.")
 
           if warnings:
               Path("/tmp/tg_alert.txt").write_text("\n".join(f"- {w}" for w in warnings), encoding="utf-8")
@@ -291,7 +291,12 @@ jobs:
 
           # 3. Upload 00_LIVE_CHANGES as Google Doc (auto-synced) + .md backup
           if [ -f "/tmp/out_gdrive/00_LIVE_CHANGES.md" ]; then
-            rclone copyto /tmp/out_gdrive/00_LIVE_CHANGES.md "${DEST_ROOT}/00_LIVE_CHANGES.md" "${ROOT_FLAGS[@]}" --verbose 2>&1 | tee -a /tmp/rclone_live.log || LIVE_RC=$?
+            for name in 00_LIVE_CHANGES 00_LIVE_CHANGES_part01 00_LIVE_CHANGES_part02 00_LIVE_CHANGES_part03; do
+              src="out_notebooklm_live/${name}.txt"
+              if [ -f "$src" ]; then
+                rclone copyto "$src" "/tmp/out_gdrive/${name}"
+              fi
+            done
             RCLONE_DRIVE_EXPORT_FORMATS=txt rclone copy /tmp/out_gdrive/00_LIVE_CHANGES.txt "${DEST_ROOT}/" "${ROOT_FLAGS[@]}" --drive-import-formats txt --drive-export-formats txt --verbose 2>&1 | tee -a /tmp/rclone_live.log || LIVE_RC=$?
           fi
 
