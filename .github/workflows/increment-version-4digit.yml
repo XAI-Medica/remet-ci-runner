@@ -106,3 +106,8 @@ jobs:
           git add .
           git commit -m "Increment 4th digit of version (was $PREV_VERSION)" || echo "No changes to commit"
           git push origin HEAD:${TARGET_BRANCH}
+
+      - name: Clean Workspace
+        if: always()
+        shell: bash
+        run: rm -rf * .[!.]* || true

@@ -180,3 +180,8 @@ jobs:
           }
           Remove-Item -Recurse -Force $logDir -ErrorAction SilentlyContinue
           Remove-Item -Force encoding_gate.log, nuget_restore.log, msbuild.log, msbuild_console.log, unittest.log -ErrorAction SilentlyContinue
+
+      - name: Clean Workspace
+        if: always()
+        shell: pwsh
+        run: Remove-Item -Recurse -Force OutPut, tmpProj, * -ErrorAction SilentlyContinue || $true

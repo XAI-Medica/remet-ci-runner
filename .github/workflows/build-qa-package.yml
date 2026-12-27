@@ -892,6 +892,7 @@ jobs:
                 ForEach-Object { ($_ -split '#', 2)[0].Trim() } |
                 Where-Object { $_ -match '^[^@\s]+@[^@\s]+\.[^@\s]+$' } |
                 Select-Object -Unique)
+              foreach ($e in $shareEmails) { Write-Host "::add-mask::$e" }
             }
             $qaFolderId = Get-GDriveFolderId -RcloneBin $rcloneExe -RemotePath $destPath
             $rtFolderId = Get-GDriveFolderId -RcloneBin $rcloneExe -RemotePath $runtimeDestPath

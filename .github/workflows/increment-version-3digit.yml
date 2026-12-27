@@ -131,3 +131,8 @@ jobs:
           git add .
           git commit -m "Increment 3rd digit of version and reset 4th digit to 0" || echo "No changes to commit"
           git push origin HEAD:${TARGET_BRANCH}
+
+      - name: Clean Workspace
+        if: always()
+        shell: bash
+        run: rm -rf * .[!.]* || true

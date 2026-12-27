@@ -694,6 +694,7 @@ jobs:
                 ForEach-Object { ($_ -split '#', 2)[0].Trim() } |
                 Where-Object { $_ -match '^[^@\s]+@[^@\s]+\.[^@\s]+$' } |
                 Select-Object -Unique)
+              foreach ($e in $shareEmails) { Write-Host "::add-mask::$e" }
             } else {
               Write-Warning "$shareFile not found; skipping automatic Google Drive sharing."
             }
