@@ -31,7 +31,96 @@ on:
     types: [build-qa-package]
 
 jobs:
+  pre-merge-gate:
+    name: Pre-Merge Verification Gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      TARGET_BRANCH: ${{ inputs.branch || github.event.client_payload.branch || 'master' }}
+    steps:
+      - name: Validate Secrets
+        shell: bash
+        run: |
+          if [ -z "${{ secrets.PRIVATE_REPO_TOKEN }}" ]; then
+            echo "::error::CRITICAL: 'PRIVATE_REPO_TOKEN' secret is missing!"
+            exit 1
+          fi
+
+      - name: Checkout Private Repository
+        uses: actions/checkout@v5
+        with:
+          repository: XAI-Medica/Remet
+          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          ref: ${{ env.TARGET_BRANCH }}
+          fetch-depth: 1
+          lfs: false
+
+      - name: Install Linux C++ test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build libgtest-dev
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Verify .rc UTF-16 LE BOM & no merge conflict markers
+        shell: python3 {0}
+        run: |
+          import re
+          import sys
+          from pathlib import Path
+
+          errors = []
+          utf16_rc_files = [
+              "REMET/Remet.rc",
+              "RemetDataBase/RemetDataBase.rc",
+              "ICADLL/ica.rc",
+              "REMET SDK/UI/UI.rc",
+          ]
+          for rc_rel in utf16_rc_files:
+              p = Path(rc_rel)
+              if p.exists() and p.read_bytes()[:2] != b"\xff\xfe":
+                  errors.append(f"UTF-16 LE BOM missing in {rc_rel}")
+
+          conflict_pat = re.compile(
+              b"(?m)^(" + (b"<" * 7) + b" |" + (b"=" * 7) + b"\r?$|" + (b">" * 7) + b" )"
+          )
+          for p in Path(".").rglob("*"):
+              if not p.is_file() or ".git" in p.parts:
+                  continue
+              if p.suffix.lower() not in {".cpp", ".c", ".h", ".hpp", ".py", ".md", ".yml", ".yaml", ".wxs", ".wxi"}:
+                  continue
+              raw = p.read_bytes()
+              if b"\x00" in raw[:4096]:
+                  continue
+              if conflict_pat.search(raw):
+                  errors.append(f"Unresolved merge conflict marker in {p}")
+
+          if errors:
+              for e in errors:
+                  print(f"::error::{e}")
+              sys.exit(1)
+          print("Resource BOM and conflict marker checks passed.")
+
+      - name: Build & test RemetCore (CTest)
+        run: |
+          cmake -S RemetCore -B build_core_qa -DCMAKE_BUILD_TYPE=Debug -DREMET_CORE_BUILD_SHARED=ON -DREMET_CORE_BUILD_TESTS=ON
+          cmake --build build_core_qa --config Debug --parallel
+          ctest --test-dir build_core_qa -C Debug --output-on-failure
+
+      - name: Run Python regression unit tests
+        run: |
+          python scripts/run_unit_tests.py --py-only --timeout 300
+
+      - name: Clean Workspace
+        if: always()
+        shell: bash
+        run: rm -rf * .[!.]* || true
+
   build-qa-package:
+    needs: pre-merge-gate
     runs-on: windows-2022
     env:
       TARGET_BRANCH: ${{ inputs.branch || github.event.client_payload.branch || 'master' }}
