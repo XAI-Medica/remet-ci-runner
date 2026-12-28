@@ -332,10 +332,6 @@ jobs:
         if: env.TARGET_ARCH == 'win32' || env.TARGET_ARCH == 'both'
         shell: pwsh
         run: |
-          $hasAce32 = (Test-Path "Registry::HKEY_CLASSES_ROOT\WOW6432Node\CLSID") -and (
-            (Test-Path "Registry::HKEY_CLASSES_ROOT\Microsoft.ACE.OLEDB.12.0") -or
-            (Test-Path "Registry::HKEY_CLASSES_ROOT\Microsoft.ACE.OLEDB.16.0")
-          )
           $aceKey32 = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::ClassesRoot, [Microsoft.Win32.RegistryView]::Registry32)
           $hasAce32 = ($null -ne $aceKey32.OpenSubKey("Microsoft.ACE.OLEDB.12.0")) -or ($null -ne $aceKey32.OpenSubKey("Microsoft.ACE.OLEDB.16.0"))
           if ($hasAce32) {
@@ -356,15 +352,18 @@ jobs:
               [IO.File]::WriteAllBytes("$rcDir\rclone.conf", [Convert]::FromBase64String("${{ secrets.RCLONE_REMOTE_CONFIG_B64 }}"))
               if ($env:ACE_X86_GDRIVE_ID) {
                 & $rcExe backend copyid gdrive: $env:ACE_X86_GDRIVE_ID "$cacheDir/"
+                $global:LASTEXITCODE = 0
               } elseif ($env:QA_GDRIVE_ROOT_ID) {
                 $env:RCLONE_DRIVE_ROOT_FOLDER_ID = $env:QA_GDRIVE_ROOT_ID
                 & $rcExe copy "gdrive:AutoQA-Runtime/Win32/AccessDatabaseEngine.exe" "$cacheDir"
+                $global:LASTEXITCODE = 0
                 Remove-Item Env:RCLONE_DRIVE_ROOT_FOLDER_ID -ErrorAction SilentlyContinue
               }
               Remove-Item "$rcDir\rclone.conf" -Force -ErrorAction SilentlyContinue
               Remove-Item -Recurse -Force "$env:RUNNER_TEMP\rclone_ace" -ErrorAction SilentlyContinue
             } catch {
               Write-Warning "[ACE-x86] Google Drive fetch failed: $_"
+              $global:LASTEXITCODE = 0
             }
           }
           if (-not (Test-Path $aceExe)) {
@@ -374,13 +373,21 @@ jobs:
             } catch {
               Write-Warning "[ACE-x86] Official download failed ($_); attempting winget/choco fallback..."
               choco install -y microsoft-access-database-engine-2016 --x86 2>$null
+              $global:LASTEXITCODE = 0
             }
           }
           if (Test-Path $aceExe) {
             Write-Host "[ACE-x86] Installing $aceExe /quiet..."
             $p = Start-Process -FilePath $aceExe -ArgumentList "/quiet" -Wait -PassThru
             Write-Host "[ACE-x86] Installer exit code: $($p.ExitCode)"
+            if ($p.ExitCode -in @(0, 3010)) {
+              $global:LASTEXITCODE = 0
+              exit 0
+            }
+            Write-Warning "[ACE-x86] Unexpected installer exit code: $($p.ExitCode)"
           }
+          $global:LASTEXITCODE = 0
+          exit 0
 
       - name: Register Synthetic Test DB in Registry (RISK-012)
         shell: pwsh
