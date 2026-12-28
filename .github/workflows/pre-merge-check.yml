@@ -11,16 +11,11 @@ on:
         description: 'Optional exact commit SHA in private repo for status reporting'
         required: false
         default: ''
-      run_unit_tests:
-        description: 'Run C++ unit tests (RemetCore CTest + Remet.exe Win32/x64 GTest)'
+      run_tests:
+        description: 'Run all tests (RemetCore CTest, Python regression tests, C++ Win32/x64 GTest)'
         required: false
         type: boolean
         default: true
-      run_python_regression_tests:
-        description: 'Run Python regression tests on synthetic data (scripts/run_unit_tests.py --py-only)'
-        required: false
-        type: boolean
-        default: false
   repository_dispatch:
     types: [pre-merge-check]
 
@@ -43,17 +38,12 @@ jobs:
       - name: Resolve Test Options
         shell: bash
         run: |
-          RAW_UNIT="${{ inputs.run_unit_tests }}"
-          if [ -z "$RAW_UNIT" ]; then RAW_UNIT="${{ github.event.client_payload.run_unit_tests }}"; fi
-          if [ -z "$RAW_UNIT" ]; then RAW_UNIT="true"; fi
+          RAW_TESTS="${{ inputs.run_tests }}"
+          if [ -z "$RAW_TESTS" ]; then RAW_TESTS="${{ github.event.client_payload.run_tests }}"; fi
+          if [ -z "$RAW_TESTS" ]; then RAW_TESTS="true"; fi
 
-          RAW_PY="${{ inputs.run_python_regression_tests }}"
-          if [ -z "$RAW_PY" ]; then RAW_PY="${{ github.event.client_payload.run_python_regression_tests }}"; fi
-          if [ -z "$RAW_PY" ]; then RAW_PY="false"; fi
-
-          echo "DO_RUN_UNIT_TESTS=${RAW_UNIT,,}" >> "$GITHUB_ENV"
-          echo "DO_RUN_PYTHON_REGRESSION=${RAW_PY,,}" >> "$GITHUB_ENV"
-          echo "Resolved test options: DO_RUN_UNIT_TESTS=${RAW_UNIT,,}, DO_RUN_PYTHON_REGRESSION=${RAW_PY,,}"
+          echo "DO_RUN_TESTS=${RAW_TESTS,,}" >> "$GITHUB_ENV"
+          echo "Resolved test option: DO_RUN_TESTS=${RAW_TESTS,,}"
 
       - name: Checkout Private Repository
         uses: actions/checkout@v4
@@ -65,7 +55,7 @@ jobs:
           lfs: false
 
       - name: Install Linux C++ test dependencies
-        if: env.DO_RUN_UNIT_TESTS == 'true'
+        if: env.DO_RUN_TESTS == 'true'
         run: |
           sudo apt-get update
           sudo apt-get install -y cmake ninja-build libgtest-dev
@@ -117,14 +107,14 @@ jobs:
           print("Resource BOM and conflict marker checks passed.")
 
       - name: Build & test RemetCore (CTest)
-        if: env.DO_RUN_UNIT_TESTS == 'true'
+        if: env.DO_RUN_TESTS == 'true'
         run: |
           cmake -S RemetCore -B build_core_premerge -DCMAKE_BUILD_TYPE=Debug -DREMET_CORE_BUILD_SHARED=ON -DREMET_CORE_BUILD_TESTS=ON
           cmake --build build_core_premerge --config Debug --parallel
           ctest --test-dir build_core_premerge -C Debug --output-on-failure
 
-      - name: Run Python regression tests on synthetic data
-        if: env.DO_RUN_PYTHON_REGRESSION == 'true'
+      - name: Run Python regression unit tests
+        if: env.DO_RUN_TESTS == 'true'
         run: |
           python scripts/run_unit_tests.py --py-only --timeout 300
 
@@ -156,17 +146,12 @@ jobs:
       - name: Resolve Test Options
         shell: pwsh
         run: |
-          $rawUnit = "${{ inputs.run_unit_tests }}"
-          if ([string]::IsNullOrWhiteSpace($rawUnit)) { $rawUnit = "${{ github.event.client_payload.run_unit_tests }}" }
-          $doUnit = if ([string]::IsNullOrWhiteSpace($rawUnit)) { "true" } else { $rawUnit.ToLowerInvariant() }
+          $rawTests = "${{ inputs.run_tests }}"
+          if ([string]::IsNullOrWhiteSpace($rawTests)) { $rawTests = "${{ github.event.client_payload.run_tests }}" }
+          $doTests = if ([string]::IsNullOrWhiteSpace($rawTests)) { "true" } else { $rawTests.ToLowerInvariant() }
 
-          $rawPy = "${{ inputs.run_python_regression_tests }}"
-          if ([string]::IsNullOrWhiteSpace($rawPy)) { $rawPy = "${{ github.event.client_payload.run_python_regression_tests }}" }
-          $doPy = if ([string]::IsNullOrWhiteSpace($rawPy)) { "false" } else { $rawPy.ToLowerInvariant() }
-
-          "DO_RUN_UNIT_TESTS=$doUnit" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          "DO_RUN_PYTHON_REGRESSION=$doPy" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          Write-Host "Resolved test options: DO_RUN_UNIT_TESTS=$doUnit, DO_RUN_PYTHON_REGRESSION=$doPy"
+          "DO_RUN_TESTS=$doTests" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "Resolved test option: DO_RUN_TESTS=$doTests"
 
       - name: Set Pending Commit Status (when SHA provided)
         if: env.INPUT_SHA != ''
@@ -323,7 +308,7 @@ jobs:
           python-version: '3.11'
 
       - name: Install Python Unit Test Dependencies
-        if: env.DO_RUN_PYTHON_REGRESSION == 'true'
+        if: env.DO_RUN_TESTS == 'true'
         shell: pwsh
         run: |
           python -m pip install --upgrade pip
@@ -501,20 +486,14 @@ jobs:
               else:
                   print(f"[DLL-CHECK] {arch_name}: all static imports resolved ({len(modules)} modules).")
 
-      - name: Run Unit Tests (C++ Win32/x64, Optional Python Regression)
-        if: env.DO_RUN_UNIT_TESTS == 'true' || env.DO_RUN_PYTHON_REGRESSION == 'true'
+      - name: Run All Unit Tests (C++ Win32/x64 + Python)
+        if: env.DO_RUN_TESTS == 'true'
         shell: pwsh
         env:
           PYTHONUTF8: "1"
           PYTHONIOENCODING: "utf-8"
         run: |
-          if ($env:DO_RUN_UNIT_TESTS -eq 'true' -and $env:DO_RUN_PYTHON_REGRESSION -eq 'true') {
-            python scripts/run_unit_tests.py --arch both --require-all-arch --no-hardware --timeout 300
-          } elseif ($env:DO_RUN_UNIT_TESTS -eq 'true') {
-            python scripts/run_unit_tests.py --cpp-only --arch both --require-all-arch --no-hardware --timeout 300
-          } else {
-            python scripts/run_unit_tests.py --py-only --timeout 300
-          }
+          python scripts/run_unit_tests.py --arch both --require-all-arch --no-hardware --timeout 300
 
       - name: Upload Debug Builds to Google Drive (Pre-Merge Folder)
         shell: pwsh
