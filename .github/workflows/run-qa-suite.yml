@@ -19,6 +19,8 @@ on:
         description: 'QA suite mode'
         type: choice
         options:
+          - clinical
+          - retest
           - instructions
           - full
           - typical
@@ -63,6 +65,8 @@ jobs:
       TELEGRAM_UPLOAD_REPORT: ${{ inputs.telegram_upload_report || github.event.client_payload.telegram_upload_report || 'false' }}
       PRIVATE_REPO: "XAI-Medica/Remet"
       QA_GDRIVE_ROOT_ID: "11S07O-WqCpy6ZhETvp9EUFbeQY0raMAq"
+      QA_DATASET_GDRIVE_ID: ${{ vars.QA_DATASET_GDRIVE_ID || '' }}
+      ACE_X86_GDRIVE_ID: ${{ vars.ACE_X86_GDRIVE_ID || '' }}
       GDRIVE_RUNTIME_WIN32_ID: "1fjVOhfDjtFj1plIJB2xCr28ugq0J757s"
       GDRIVE_RUNTIME_X64_ID: "1v5YZV6tbzmiVuBBVZZyCt5TBOlLredvF"
       OutPut: ${{ github.workspace }}\OutPut
@@ -158,10 +162,44 @@ jobs:
                 Write-Warning "Release '$env:DATASET_TAG' has no .zip asset; continuing without synthetic visit files."
               }
             } catch {
-              Write-Warning "Synthetic dataset release '$env:DATASET_TAG' not found or inaccessible ($_); continuing with preflight + DB/shell tests."
+              Write-Warning "Synthetic dataset release '$env:DATASET_TAG' not found or inaccessible ($_); trying QA_DATASET_GDRIVE_ID if configured."
             }
           }
+          if (-not $datasetJson -and $env:QA_DATASET_GDRIVE_ID -and "${{ secrets.RCLONE_REMOTE_CONFIG_B64 }}") {
+            try {
+              Invoke-WebRequest -Uri "https://downloads.rclone.org/rclone-current-windows-amd64.zip" -OutFile "rclone_ds.zip"
+              Expand-Archive -Path rclone_ds.zip -DestinationPath "$env:RUNNER_TEMP\rclone_ds" -Force
+              Remove-Item -Force rclone_ds.zip -ErrorAction SilentlyContinue
+              $rcloneDs = (Get-ChildItem -Path "$env:RUNNER_TEMP\rclone_ds" -Filter "rclone.exe" -Recurse | Select-Object -First 1).FullName
+              $rcDir = "$env:USERPROFILE\.config\rclone"
+              New-Item -ItemType Directory -Path $rcDir -Force | Out-Null
+              [IO.File]::WriteAllBytes("$rcDir\rclone.conf", [Convert]::FromBase64String("${{ secrets.RCLONE_REMOTE_CONFIG_B64 }}"))
+              New-Item -ItemType Directory -Path "$env:RUNNER_TEMP\qa_ds_dl" -Force | Out-Null
+              & $rcloneDs backend copyid gdrive: $env:QA_DATASET_GDRIVE_ID "$env:RUNNER_TEMP\qa_ds_dl/"
+              $zipCand = Get-ChildItem -Path "$env:RUNNER_TEMP\qa_ds_dl" -Filter "*.zip" | Select-Object -First 1
+              if ($zipCand) {
+                New-Item -ItemType Directory -Path $datasetDir -Force | Out-Null
+                Expand-Archive -Path $zipCand.FullName -DestinationPath $datasetDir -Force
+                $manifestCand = Get-ChildItem -Path $datasetDir -Filter "qa_dataset.json" -Recurse | Select-Object -First 1
+                if ($manifestCand) { $datasetJson = $manifestCand.FullName }
+              }
+              Remove-Item "$rcDir\rclone.conf" -Force -ErrorAction SilentlyContinue
+              Remove-Item -Recurse -Force "$env:RUNNER_TEMP\rclone_ds","$env:RUNNER_TEMP\qa_ds_dl" -ErrorAction SilentlyContinue
+            } catch {
+              Write-Warning "Failed to download qa_dataset.zip via QA_DATASET_GDRIVE_ID: $_"
+            }
+          }
+          $testDbDir = ""
+          if (Test-Path $datasetDir) {
+            $dbCand = Get-ChildItem -Path $datasetDir -Directory -Filter "*.DB" -Recurse | Select-Object -First 1
+            if ($dbCand) { $testDbDir = $dbCand.FullName }
+          }
+          if (-not $testDbDir) {
+            $testDbDir = "$env:RUNNER_TEMP\qa_dataset\QA_Synthetic.DB"
+            New-Item -ItemType Directory -Path $testDbDir -Force | Out-Null
+          }
           "QA_DATASET_JSON=$datasetJson" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "QA_TEST_DB_DIR=$testDbDir" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: Add MSBuild to PATH
         uses: microsoft/setup-msbuild@v3
@@ -283,10 +321,90 @@ jobs:
           }
           Remove-Item "$rcloneConfigDir\rclone.conf" -Force -ErrorAction SilentlyContinue
 
+      - name: Cache 32-bit AccessDatabaseEngine Redistributable
+        if: env.TARGET_ARCH == 'win32' || env.TARGET_ARCH == 'both'
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}\ace_cache
+          key: win32-ace-redist-v1
+
+      - name: Ensure 32-bit AccessDatabaseEngine (Win32 DB Tests)
+        if: env.TARGET_ARCH == 'win32' || env.TARGET_ARCH == 'both'
+        shell: pwsh
+        run: |
+          $hasAce32 = (Test-Path "Registry::HKEY_CLASSES_ROOT\WOW6432Node\CLSID") -and (
+            (Test-Path "Registry::HKEY_CLASSES_ROOT\Microsoft.ACE.OLEDB.12.0") -or
+            (Test-Path "Registry::HKEY_CLASSES_ROOT\Microsoft.ACE.OLEDB.16.0")
+          )
+          $aceKey32 = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::ClassesRoot, [Microsoft.Win32.RegistryView]::Registry32)
+          $hasAce32 = ($null -ne $aceKey32.OpenSubKey("Microsoft.ACE.OLEDB.12.0")) -or ($null -ne $aceKey32.OpenSubKey("Microsoft.ACE.OLEDB.16.0"))
+          if ($hasAce32) {
+            Write-Host "[ACE-x86] 32-bit Microsoft.ACE.OLEDB provider already installed."
+            exit 0
+          }
+          $cacheDir = "$env:RUNNER_TEMP\ace_cache"
+          New-Item -ItemType Directory -Path $cacheDir -Force | Out-Null
+          $aceExe = Join-Path $cacheDir "AccessDatabaseEngine.exe"
+          if (-not (Test-Path $aceExe) -and "${{ secrets.RCLONE_REMOTE_CONFIG_B64 }}") {
+            try {
+              Invoke-WebRequest -Uri "https://downloads.rclone.org/rclone-current-windows-amd64.zip" -OutFile "rclone_ace.zip"
+              Expand-Archive -Path rclone_ace.zip -DestinationPath "$env:RUNNER_TEMP\rclone_ace" -Force
+              Remove-Item -Force rclone_ace.zip -ErrorAction SilentlyContinue
+              $rcExe = (Get-ChildItem -Path "$env:RUNNER_TEMP\rclone_ace" -Filter "rclone.exe" -Recurse | Select-Object -First 1).FullName
+              $rcDir = "$env:USERPROFILE\.config\rclone"
+              New-Item -ItemType Directory -Path $rcDir -Force | Out-Null
+              [IO.File]::WriteAllBytes("$rcDir\rclone.conf", [Convert]::FromBase64String("${{ secrets.RCLONE_REMOTE_CONFIG_B64 }}"))
+              if ($env:ACE_X86_GDRIVE_ID) {
+                & $rcExe backend copyid gdrive: $env:ACE_X86_GDRIVE_ID "$cacheDir/"
+              } elseif ($env:QA_GDRIVE_ROOT_ID) {
+                $env:RCLONE_DRIVE_ROOT_FOLDER_ID = $env:QA_GDRIVE_ROOT_ID
+                & $rcExe copy "gdrive:AutoQA-Runtime/Win32/AccessDatabaseEngine.exe" "$cacheDir"
+                Remove-Item Env:RCLONE_DRIVE_ROOT_FOLDER_ID -ErrorAction SilentlyContinue
+              }
+              Remove-Item "$rcDir\rclone.conf" -Force -ErrorAction SilentlyContinue
+              Remove-Item -Recurse -Force "$env:RUNNER_TEMP\rclone_ace" -ErrorAction SilentlyContinue
+            } catch {
+              Write-Warning "[ACE-x86] Google Drive fetch failed: $_"
+            }
+          }
+          if (-not (Test-Path $aceExe)) {
+            try {
+              Write-Host "[ACE-x86] Downloading official Microsoft Access Database Engine 2016 (32-bit)..."
+              Invoke-WebRequest -Uri "https://download.microsoft.com/download/3/5/C/35C84C36-661A-44E6-9324-8786B8DBE231/accessdatabaseengine.exe" -OutFile $aceExe -TimeoutSec 120
+            } catch {
+              Write-Warning "[ACE-x86] Official download failed ($_); attempting winget/choco fallback..."
+              choco install -y microsoft-access-database-engine-2016 --x86 2>$null
+            }
+          }
+          if (Test-Path $aceExe) {
+            Write-Host "[ACE-x86] Installing $aceExe /quiet..."
+            $p = Start-Process -FilePath $aceExe -ArgumentList "/quiet" -Wait -PassThru
+            Write-Host "[ACE-x86] Installer exit code: $($p.ExitCode)"
+          }
+
+      - name: Register Synthetic Test DB in Registry (RISK-012)
+        shell: pwsh
+        run: |
+          $dbDir = $env:QA_TEST_DB_DIR
+          if (-not $dbDir) { $dbDir = "$env:RUNNER_TEMP\qa_dataset\QA_Synthetic.DB" }
+          New-Item -ItemType Directory -Path $dbDir -Force | Out-Null
+          $baseXml = Join-Path $dbDir "BaseInfo.xml"
+          if (-not (Test-Path $baseXml)) {
+            '<?xml version="1.0" encoding="utf-8"?><XMLDataDepot><Information><Name>QA Synthetic DB</Name></Information></XMLDataDepot>' | Set-Content -Path $baseXml -Encoding utf8
+          }
+          $regPath = "HKCU:\Software\STC REMET\DataBase\BaseLinks"
+          New-Item -Path $regPath -Force | Out-Null
+          $dbSettings = '<?xml version="1.0" encoding="utf-8"?><DBSettings><Type>File</Type><Name>QA Synthetic DB</Name></DBSettings>'
+          Set-ItemProperty -Path $regPath -Name $dbDir -Value $dbSettings
+          Set-ItemProperty -Path $regPath -Name "(default)" -Value $dbDir
+          "REMET_QA_TEST_DB_DIR=$dbDir" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "[DB-REG] Registered synthetic DB in $regPath -> $dbDir"
+
       - name: Setup Python & Install QA Dependencies
         uses: actions/setup-python@v6
         with:
           python-version: '3.11'
+          architecture: ${{ (inputs.arch || github.event.client_payload.arch || 'win32') == 'win32' && 'x86' || 'x64' }}
 
       - name: Install Python QA Requirements & Run Headless Unit Tests
         shell: pwsh
@@ -418,6 +536,7 @@ jobs:
             $env:PATH = "$x64p;$x64p\Common Files\Remet;$x64p\Common Files\Remet\DataBase;$env:PATH"
           }
           if ($env:QA_DATASET_JSON) { $psArgs.Dataset = $env:QA_DATASET_JSON }
+          if ($env:QA_TEST_DB_DIR) { $psArgs.TestDbDir = $env:QA_TEST_DB_DIR }
           if ($env:ALLOW_RISKY -eq "true") { $psArgs.AllowRisky = $true }
 
           .\scripts\qa_runner\run_qa_suite.ps1 @psArgs
