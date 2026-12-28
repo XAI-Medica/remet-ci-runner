@@ -317,9 +317,86 @@ jobs:
             if ("${{ secrets.REMET_CI_LIC_B64 }}") {
               $licBytes = [Convert]::FromBase64String("${{ secrets.REMET_CI_LIC_B64 }}")
               [IO.File]::WriteAllBytes((Join-Path $buildDir "remet_ci.lic"), $licBytes)
+              [IO.File]::WriteAllBytes((Join-Path $commonRemet "remet_ci.lic"), $licBytes)
+              Write-Host "Staged remet_ci.lic into $buildDir and $commonRemet"
+            } else {
+              Write-Warning "REMET_CI_LIC_B64 secret is not configured; continuing without remet_ci.lic."
             }
           }
           Remove-Item "$rcloneConfigDir\rclone.conf" -Force -ErrorAction SilentlyContinue
+
+      - name: Install DirectX 9 Runtime (d3dx9) if Missing
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.RELEASES_REPO_TOKEN || secrets.PRIVATE_REPO_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $has64 = @(Get-ChildItem "$env:WINDIR\System32\d3dx9_*.dll" -ErrorAction SilentlyContinue).Count -gt 0
+          $has32 = @(Get-ChildItem "$env:WINDIR\SysWOW64\d3dx9_*.dll" -ErrorAction SilentlyContinue).Count -gt 0
+          if ($has64 -and $has32) {
+            Write-Host "[DirectX9] d3dx9_*.dll already present in System32 and SysWOW64."
+            exit 0
+          }
+
+          $dxDir = "$env:RUNNER_TEMP\directx9"
+          $dxExtract = "$dxDir\extracted"
+          Remove-Item -Recurse -Force $dxDir -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Path $dxExtract -Force | Out-Null
+
+          $dxUrl = "https://github.com/XAI-Medica/remet.releases/releases/download/other-distr-v1/DirectXInstaller.exe"
+          $exePath = "$dxDir\DirectXInstaller.exe"
+          $downloaded = $false
+
+          try {
+            Write-Host "[DirectX9] Downloading DirectXInstaller.exe from $dxUrl ..."
+            Invoke-WebRequest -Uri $dxUrl -OutFile $exePath -UseBasicParsing
+            if ((Test-Path $exePath) -and ((Get-Item $exePath).Length -gt 100000)) { $downloaded = $true }
+          } catch {
+            Write-Warning "[DirectX9] Direct download failed: $_"
+          }
+
+          if (-not $downloaded -and $env:GH_TOKEN) {
+            Write-Host "[DirectX9] Trying gh release download fallback..."
+            gh release download other-distr-v1 --repo XAI-Medica/remet.releases --pattern "DirectXInstaller.exe" --dir $dxDir --clobber
+            $global:LASTEXITCODE = 0
+            if ((Test-Path $exePath) -and ((Get-Item $exePath).Length -gt 100000)) { $downloaded = $true }
+          }
+
+          if (-not $downloaded) {
+            Write-Error "[DirectX9] Failed to download DirectXInstaller.exe from $dxUrl"
+            exit 1
+          }
+
+          Write-Host "[DirectX9] Installing DirectX 9 Runtime ($exePath)..."
+          $p = Start-Process -FilePath $exePath -ArgumentList "/Q", "/T:`"$dxExtract`"" -Wait -PassThru
+          $dxSetup = Get-ChildItem -Path $dxExtract -Filter "DXSETUP.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($dxSetup) {
+            $proc = Start-Process -FilePath $dxSetup.FullName -ArgumentList "/silent" -Wait -PassThru
+            if ($proc.ExitCode -ne 0) {
+              Write-Error "[DirectX9] DXSETUP.exe failed with exit code $($proc.ExitCode)"
+              exit $proc.ExitCode
+            }
+          } else {
+            $p2 = Start-Process -FilePath $exePath -ArgumentList "/silent" -Wait -PassThru
+            if ($p2.ExitCode -ne 0) {
+              $p3 = Start-Process -FilePath $exePath -ArgumentList "/Q" -Wait -PassThru
+              if ($p3.ExitCode -ne 0) {
+                Write-Error "[DirectX9] DirectXInstaller.exe failed with exit code $($p3.ExitCode)"
+                exit $p3.ExitCode
+              }
+            }
+          }
+
+          $has64After = @(Get-ChildItem "$env:WINDIR\System32\d3dx9_*.dll" -ErrorAction SilentlyContinue).Count -gt 0
+          $has32After = @(Get-ChildItem "$env:WINDIR\SysWOW64\d3dx9_*.dll" -ErrorAction SilentlyContinue).Count -gt 0
+          Write-Host "[DirectX9] Check after install: System32=$has64After, SysWOW64=$has32After"
+          if (-not ($has64After -and $has32After)) {
+            Write-Error "[DirectX9] d3dx9_*.dll still missing after DirectX installation!"
+            exit 1
+          }
+          Remove-Item -Recurse -Force $dxDir -ErrorAction SilentlyContinue
+          $global:LASTEXITCODE = 0
+          exit 0
 
       - name: Cache 32-bit AccessDatabaseEngine Redistributable
         if: env.TARGET_ARCH == 'win32' || env.TARGET_ARCH == 'both'
@@ -559,6 +636,27 @@ jobs:
           }
           "QA_VERDICT=$verdict" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           if ($code -ne 0) { exit $code }
+
+      - name: Publish QA Report to GitHub Step Summary
+        if: always() && env.QA_OUT_DIR != ''
+        shell: pwsh
+        run: |
+          $reportMd = Join-Path $env:QA_OUT_DIR "QA_REPORT_DEV.md"
+          if (Test-Path $reportMd) {
+            $content = Get-Content $reportMd -Raw -Encoding utf8
+            if ($env:GITHUB_STEP_SUMMARY) {
+              [IO.File]::AppendAllText($env:GITHUB_STEP_SUMMARY, $content + "`n", (New-Object Text.UTF8Encoding($false)))
+            }
+            Write-Host "=== QA_REPORT_DEV.md (summary) ==="
+            Get-Content $reportMd -Encoding utf8 | Select-Object -First 80 | ForEach-Object { Write-Host $_ }
+          } else {
+            Write-Warning "QA_REPORT_DEV.md not found in $env:QA_OUT_DIR"
+          }
+          $covMd = Join-Path $env:QA_OUT_DIR "QA_COVERAGE_REPORT.md"
+          if ((Test-Path $covMd) -and $env:GITHUB_STEP_SUMMARY) {
+            $covText = "`n---`n" + (Get-Content $covMd -Raw -Encoding utf8)
+            [IO.File]::AppendAllText($env:GITHUB_STEP_SUMMARY, $covText, (New-Object Text.UTF8Encoding($false)))
+          }
 
       - name: Upload QA Reports to Private Google Drive
         if: always() && env.QA_OUT_DIR != ''
