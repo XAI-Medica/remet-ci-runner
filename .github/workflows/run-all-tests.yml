@@ -22,11 +22,11 @@ on:
       include_release:
         description: 'Also run Release_Remet UI suite alongside Debug_Remet'
         type: boolean
-        default: false
+        default: true
       include_installer_test:
-        description: 'Build Install.sln and smoke-test silent Setup_Win32/Setup_x64 install'
+        description: 'Build all Release targets + Install.sln and smoke-test silent Setup_Win32/Setup_x64 install'
         type: boolean
-        default: false
+        default: true
       strict:
         description: 'Fail UI job when overall QA verdict is FAIL'
         type: boolean
@@ -634,16 +634,56 @@ jobs:
       - name: Restore NuGet Packages
         run: nuget restore Remet19.sln
 
-      - name: Build Release_Remet & Install.sln (Win32 & x64)
+      - name: Build All Release Targets & Install.sln (Win32 & x64)
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           foreach ($plat in @("Win32", "x64")) {
+            Write-Host "=== Building Release targets ($plat) ==="
             MSBuild.exe /m:1 Remet19.sln "/t:Clean;Build" /p:Configuration=Release_Remet /p:Platform=$plat /v:minimal
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            foreach ($cfg in @("Release_OnlyNeurocom", "Release_OnlyReocom", "Release_OnlySpirocom", "Release_OnlyStress")) {
+              Write-Host "Building $cfg ($plat)..."
+              MSBuild.exe /m:1 Remet19.sln /t:Build /p:Configuration=$cfg /p:Platform=$plat /v:minimal
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
+            Write-Host "Building Install.sln ($plat)..."
             MSBuild.exe /m:1 Install.sln /t:Rebuild /p:Configuration=Installer_Release /p:Platform=$plat /v:minimal
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
+
+      - name: Install DirectX 9 Runtime (d3dx9) if Missing
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.RELEASES_REPO_TOKEN || secrets.PRIVATE_REPO_TOKEN }}
+        run: |
+          $has64 = @(Get-ChildItem "$env:WINDIR\System32\d3dx9_*.dll" -ErrorAction SilentlyContinue).Count -gt 0
+          $has32 = @(Get-ChildItem "$env:WINDIR\SysWOW64\d3dx9_*.dll" -ErrorAction SilentlyContinue).Count -gt 0
+          if ($has64 -and $has32) { exit 0 }
+          $dxDir = "$env:RUNNER_TEMP\directx9"
+          $dxExtract = "$dxDir\extracted"
+          New-Item -ItemType Directory -Path $dxExtract -Force | Out-Null
+          $exePath = "$dxDir\DirectXInstaller.exe"
+          try {
+            Invoke-WebRequest -Uri "https://github.com/XAI-Medica/remet.releases/releases/download/other-distr-v1/DirectXInstaller.exe" -OutFile $exePath -UseBasicParsing
+          } catch {
+            if ($env:GH_TOKEN) {
+              gh release download other-distr-v1 --repo XAI-Medica/remet.releases --pattern "DirectXInstaller.exe" --dir $dxDir --clobber
+              $global:LASTEXITCODE = 0
+            }
+          }
+          if (Test-Path $exePath) {
+            Start-Process -FilePath $exePath -ArgumentList "/Q", "/T:`"$dxExtract`"" -Wait | Out-Null
+            $dxSetup = Get-ChildItem -Path $dxExtract -Filter "DXSETUP.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($dxSetup) {
+              Start-Process -FilePath $dxSetup.FullName -ArgumentList "/silent" -Wait | Out-Null
+            } else {
+              Start-Process -FilePath $exePath -ArgumentList "/S" -Wait | Out-Null
+            }
+          }
+          Remove-Item -Recurse -Force $dxDir -ErrorAction SilentlyContinue
+          $global:LASTEXITCODE = 0
+          exit 0
 
       - name: Silent Side-by-Side Install Verification (NEW-BUG-09 / NEW-BUG-10)
         shell: pwsh
@@ -665,13 +705,18 @@ jobs:
 
           $x64Dir = "${env:ProgramFiles}\Remet"
           $x86Dir = "${env:ProgramFiles(x86)}\Remet"
-          $has64 = (Test-Path $x64Dir) -and (@(Get-ChildItem $x64Dir -Filter "*.exe" -Recurse -ErrorAction SilentlyContinue).Count -gt 0)
-          $has32 = (Test-Path $x86Dir) -and (@(Get-ChildItem $x86Dir -Filter "*.exe" -Recurse -ErrorAction SilentlyContinue).Count -gt 0)
-          Write-Host "Side-by-side install check: x64=$has64 ($x64Dir), x86=$has32 ($x86Dir)"
-          if (-not ($has64 -and $has32)) {
-            Write-Error "Side-by-side install verification failed (NEW-BUG-10 regression): x64=$has64, x86=$has32"
+          $exes64 = @(Get-ChildItem $x64Dir -Filter "*.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name)
+          $exes32 = @(Get-ChildItem $x86Dir -Filter "*.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name)
+          Write-Host "Side-by-side install check: x64=$($exes64.Count) EXEs ($($exes64 -join ', ')), x86=$($exes32.Count) EXEs ($($exes32 -join ', '))"
+          if ($exes64.Count -eq 0 -or $exes32.Count -eq 0) {
+            Write-Error "Side-by-side install verification failed (NEW-BUG-10 regression): x64=$($exes64.Count), x86=$($exes32.Count)"
             exit 1
           }
           if ($env:GITHUB_STEP_SUMMARY) {
-            [IO.File]::AppendAllText($env:GITHUB_STEP_SUMMARY, "### Installer Smoke Test: PASS`n- x64 installed in ``$x64Dir```n- Win32 installed in ``$x86Dir```n", (New-Object Text.UTF8Encoding($false)))
+            $msg = @(
+              "### Installer Smoke Test: PASS",
+              "- **x64 (`$x64Dir`):** $($exes64.Count) EXE(s) — ``$($exes64 -join ', ')``",
+              "- **Win32 (`$x86Dir`):** $($exes32.Count) EXE(s) — ``$($exes32 -join ', ')``"
+            ) -join "`n"
+            [IO.File]::AppendAllText($env:GITHUB_STEP_SUMMARY, $msg + "`n", (New-Object Text.UTF8Encoding($false)))
           }
