@@ -24,8 +24,11 @@ jobs:
     name: Pre-Merge Verification Gate
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    outputs:
+      commit_sha: ${{ steps.resolve_sha.outputs.commit_sha }}
     env:
       TARGET_BRANCH: ${{ inputs.branch || github.event.client_payload.branch || 'master' }}
+      INPUT_SHA: ${{ inputs.commit_sha || github.event.client_payload.commit_sha || '' }}
     steps:
       - name: Validate Secrets
         shell: bash
@@ -50,9 +53,17 @@ jobs:
         with:
           repository: XAI-Medica/Remet
           token: ${{ secrets.PRIVATE_REPO_TOKEN }}
-          ref: ${{ env.TARGET_BRANCH }}
+          ref: ${{ env.INPUT_SHA || env.TARGET_BRANCH }}
           fetch-depth: 1
           lfs: false
+
+      - name: Resolve Exact Commit SHA
+        id: resolve_sha
+        shell: bash
+        run: |
+          SHA="$(git rev-parse HEAD)"
+          echo "commit_sha=$SHA" >> "$GITHUB_OUTPUT"
+          echo "Pinned pre-merge commit SHA: $SHA"
 
       - name: Install Linux C++ test dependencies
         if: env.DO_RUN_TESTS == 'true'
@@ -128,7 +139,7 @@ jobs:
     runs-on: windows-2022
     env:
       TARGET_BRANCH: ${{ inputs.branch || github.event.client_payload.branch || 'master' }}
-      INPUT_SHA: ${{ inputs.commit_sha || github.event.client_payload.commit_sha || '' }}
+      INPUT_SHA: ${{ needs.pre-merge-gate.outputs.commit_sha || inputs.commit_sha || github.event.client_payload.commit_sha || '' }}
       PRIVATE_REPO: "XAI-Medica/Remet"
       RELEASES_REPO: "XAI-Medica/remet.releases"
       STATUS_CONTEXT: "Public Runner / MSBuild Debug Win32 & x64"
@@ -556,7 +567,7 @@ jobs:
           $bytes = [Convert]::FromBase64String("${{ secrets.RCLONE_REMOTE_CONFIG_B64 }}")
           [IO.File]::WriteAllBytes("$rcloneConfigDir\rclone.conf", $bytes)
 
-          $destPath = "gdrive:Remet/Business XAI-MEDICA/Distributive/$folderName/debug"
+          $destPath = "gdrive:Remet/Business XAI-MEDICA/Distributive/$folderName"
           Write-Host "Uploading pre-merge Debug builds to $destPath"
           & $rcloneExe copy "$pkgDir" "$destPath" --progress --checksum
           $rc = $LASTEXITCODE
@@ -639,7 +650,7 @@ jobs:
     runs-on: windows-2022
     env:
       TARGET_BRANCH: ${{ inputs.branch || github.event.client_payload.branch || 'master' }}
-      INPUT_SHA: ${{ inputs.commit_sha || github.event.client_payload.commit_sha || '' }}
+      INPUT_SHA: ${{ needs.pre-merge-gate.outputs.commit_sha || inputs.commit_sha || github.event.client_payload.commit_sha || '' }}
       STATUS_CONTEXT: "Public Runner / Release & Installer"
       PRIVATE_REPO: "XAI-Medica/Remet"
       OutPut: ${{ github.workspace }}\OutPut
@@ -775,7 +786,7 @@ jobs:
           $shaShort = (git rev-parse --short=7 HEAD).Trim()
           $folderName = "${tagName}_premerge_${safeBranch}_${shaShort}"
 
-          $destPath = "gdrive:Remet/Business XAI-MEDICA/Distributive/$folderName/installer"
+          $destPath = "gdrive:Remet/Business XAI-MEDICA/Distributive/$folderName"
           Write-Host "Uploading pre-merge installer to $destPath via rclone"
           & $rcloneExe copy "OutPut/remet/Inst/release" "$destPath" --progress --checksum
           $rc = $LASTEXITCODE
