@@ -1,0 +1,677 @@
+name: Run All Non-Hardware Tests (Public Runner)
+
+on:
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: 'Branch in private repo XAI-Medica/Remet'
+        required: true
+        default: 'master'
+      commit_sha:
+        description: 'Optional exact commit SHA to checkout (overrides branch if non-empty)'
+        required: false
+        default: ''
+      arch:
+        description: 'Target architecture(s)'
+        type: choice
+        options:
+          - both
+          - win32
+          - x64
+        default: both
+      include_release:
+        description: 'Also run Release_Remet UI suite alongside Debug_Remet'
+        type: boolean
+        default: false
+      include_installer_test:
+        description: 'Build Install.sln and smoke-test silent Setup_Win32/Setup_x64 install'
+        type: boolean
+        default: false
+      strict:
+        description: 'Fail UI job when overall QA verdict is FAIL'
+        type: boolean
+        default: false
+
+env:
+  PRIVATE_REPO: "XAI-Medica/Remet"
+  TARGET_REF: ${{ inputs.commit_sha != '' && inputs.commit_sha || inputs.branch || 'master' }}
+  TARGET_BRANCH: ${{ inputs.branch || 'master' }}
+  TARGET_ARCH: ${{ inputs.arch || 'both' }}
+  INCLUDE_RELEASE: ${{ inputs.include_release && 'true' || 'false' }}
+  INCLUDE_INSTALLER_TEST: ${{ inputs.include_installer_test && 'true' || 'false' }}
+  STRICT_MODE: ${{ inputs.strict && 'true' || 'false' }}
+  QA_GDRIVE_ROOT_ID: "11S07O-WqCpy6ZhETvp9EUFbeQY0raMAq"
+  QA_DATASET_GDRIVE_ID: ${{ vars.QA_DATASET_GDRIVE_ID || '' }}
+  ACE_X86_GDRIVE_ID: ${{ vars.ACE_X86_GDRIVE_ID || '' }}
+  GDRIVE_RUNTIME_WIN32_ID: "1fjVOhfDjtFj1plIJB2xCr28ugq0J757s"
+  GDRIVE_RUNTIME_X64_ID: "1v5YZV6tbzmiVuBBVZZyCt5TBOlLredvF"
+  CL: "/FS"
+
+jobs:
+  # ============================================================================
+  # JOB 1: Static hygiene + RemetCore (CMake, CTest, Python FFI)
+  # ============================================================================
+  static-and-core:
+    name: Static Checks & RemetCore
+    runs-on: windows-2022
+    steps:
+      - name: Checkout Private Repository
+        uses: actions/checkout@v5
+        with:
+          repository: XAI-Medica/Remet
+          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          ref: ${{ env.TARGET_REF }}
+          fetch-depth: 10
+          lfs: false
+
+      - name: Static Checks (Encodings, Merge Markers, RemetCore Registration)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # 1. REMET/Remet.rc must be UTF-16 LE BOM (FF FE) without U+FFFD
+          $rcPath = "REMET\Remet.rc"
+          $rcBytes = [IO.File]::ReadAllBytes($rcPath)
+          if ($rcBytes.Length -lt 2 -or $rcBytes[0] -ne 0xFF -or $rcBytes[1] -ne 0xFE) {
+            Write-Error "$rcPath is not UTF-16 LE with BOM!"
+            exit 1
+          }
+          $rcText = [Text.Encoding]::Unicode.GetString($rcBytes, 2, $rcBytes.Length - 2)
+          if ($rcText -match [char]0xFFFD) {
+            Write-Error "U+FFFD replacement character detected in $rcPath!"
+            exit 1
+          }
+
+          # 2. Check for leftover git conflict markers in scripts/ and RemetCore/
+          $conflicts = Select-String -Path (Get-ChildItem -Path "scripts","RemetCore" -Recurse -File -Include *.py,*.cpp,*.h,*.yml | Select-Object -ExpandProperty FullName) -Pattern "^(<<<<<<< |=======$|>>>>>>> )" -ErrorAction SilentlyContinue
+          if ($conflicts) {
+            $conflicts | ForEach-Object { Write-Error "Conflict marker in $($_.Path):$($_.LineNumber)" }
+            exit 1
+          }
+
+          # 3. Verify all RemetCore/src/*.cpp files are registered in RemetCore.vcxproj and RemetCore/CMakeLists.txt
+          $vcxproj = Get-Content "RemetCore\RemetCore.vcxproj" -Raw -Encoding utf8
+          $cmakeTxt = Get-Content "RemetCore\CMakeLists.txt" -Raw -Encoding utf8
+          $missing = @()
+          foreach ($f in (Get-ChildItem "RemetCore\src" -Recurse -Filter "*.cpp" -ErrorAction SilentlyContinue)) {
+            if ($vcxproj -notmatch [regex]::Escape($f.Name)) { $missing += "vcxproj:$($f.Name)" }
+            if ($cmakeTxt -notmatch [regex]::Escape($f.Name)) { $missing += "CMakeLists:$($f.Name)" }
+          }
+          if ($missing.Count -gt 0) {
+            Write-Error "Unregistered RemetCore sources: $($missing -join ', ')"
+            exit 1
+          }
+          Write-Host "[Static] All encoding, conflict-marker, and RemetCore registration checks PASSED."
+
+      - name: Setup Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+
+      - name: Build & Test RemetCore (CTest + Python FFI)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cmake -S RemetCore -B build_core_ci -DCMAKE_BUILD_TYPE=Debug -DREMET_CORE_BUILD_SHARED=ON -DREMET_CORE_BUILD_TESTS=ON
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build build_core_ci --config Debug --parallel
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ctest --test-dir build_core_ci -C Debug --output-on-failure
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python RemetCore/scripts/test_shared_ffi.py --build-dir build_core_ci --config Debug
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python RemetCore/bindings/python/test_remet_core_bindings.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  # ============================================================================
+  # JOB 2: Build Debug_Remet (Win32 & x64) + All C++ GoogleTest & Python Unit Tests
+  # ============================================================================
+  unit-and-build:
+    name: Build Debug_Remet & Unit Tests
+    needs: static-and-core
+    runs-on: windows-2022
+    env:
+      OutPut: ${{ github.workspace }}\OutPut
+      tmpProj: ${{ github.workspace }}\tmpProj
+    steps:
+      - name: Checkout Private Repository
+        uses: actions/checkout@v5
+        with:
+          repository: XAI-Medica/Remet
+          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          ref: ${{ env.TARGET_REF }}
+          fetch-depth: 10
+          lfs: false
+
+      - name: Download Alpha SDK
+        shell: pwsh
+        env:
+          PRIVATE_TOKEN: ${{ secrets.PRIVATE_REPO_TOKEN }}
+        run: |
+          $release = Invoke-RestMethod -Uri "https://api.github.com/repos/$env:PRIVATE_REPO/releases/tags/alpha-sdk-v1" -Headers @{ Authorization = "Bearer $env:PRIVATE_TOKEN" }
+          $asset = $release.assets | Where-Object { $_.name -eq "Alpha_Sdk.zip" }
+          Invoke-WebRequest -Uri $asset.url -OutFile "Alpha_Sdk.zip" -Headers @{ Authorization = "Bearer $env:PRIVATE_TOKEN"; Accept = "application/octet-stream" }
+          Expand-Archive -Path Alpha_Sdk.zip -DestinationPath . -Force
+          Remove-Item Alpha_Sdk.zip -Force
+
+      - name: Add MSBuild to PATH
+        uses: microsoft/setup-msbuild@v3
+
+      - name: Restore NuGet Packages
+        run: nuget restore Remet19.sln
+
+      - name: Build Debug_Remet (Win32 & x64) + Stage libiomp5md.dll
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $platforms = if ($env:TARGET_ARCH -eq "win32") { @("Win32") } elseif ($env:TARGET_ARCH -eq "x64") { @("x64") } else { @("Win32", "x64") }
+          foreach ($plat in $platforms) {
+            Write-Host "Building Debug_Remet ($plat)..."
+            MSBuild.exe /m:1 Remet19.sln "/t:Clean;Build" /p:Configuration=Debug_Remet /p:Platform=$plat /v:minimal
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $intelArch = if ($plat -eq "Win32") { "ia32" } else { "intel64" }
+            $commonRemet = "OutPut\REMET\$plat\Debug\Common Files\Remet"
+            New-Item -ItemType Directory -Path $commonRemet -Force | Out-Null
+            Copy-Item "Alpha_Sdk\Intel\redist\$intelArch\compiler\libiomp5md.dll" -Destination $commonRemet -Force
+          }
+
+      - name: Install DirectX 9 Runtime (d3dx9) if Missing
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.RELEASES_REPO_TOKEN || secrets.PRIVATE_REPO_TOKEN }}
+        run: |
+          $has64 = @(Get-ChildItem "$env:WINDIR\System32\d3dx9_*.dll" -ErrorAction SilentlyContinue).Count -gt 0
+          $has32 = @(Get-ChildItem "$env:WINDIR\SysWOW64\d3dx9_*.dll" -ErrorAction SilentlyContinue).Count -gt 0
+          if ($has64 -and $has32) { exit 0 }
+          $dxDir = "$env:RUNNER_TEMP\directx9"
+          $dxExtract = "$dxDir\extracted"
+          New-Item -ItemType Directory -Path $dxExtract -Force | Out-Null
+          $exePath = "$dxDir\DirectXInstaller.exe"
+          try {
+            Invoke-WebRequest -Uri "https://github.com/XAI-Medica/remet.releases/releases/download/other-distr-v1/DirectXInstaller.exe" -OutFile $exePath -UseBasicParsing
+          } catch {
+            if ($env:GH_TOKEN) {
+              gh release download other-distr-v1 --repo XAI-Medica/remet.releases --pattern "DirectXInstaller.exe" --dir $dxDir --clobber
+              $global:LASTEXITCODE = 0
+            }
+          }
+          if (-not (Test-Path $exePath)) { Write-Error "DirectXInstaller.exe missing"; exit 1 }
+          Start-Process -FilePath $exePath -ArgumentList "/Q", "/T:`"$dxExtract`"" -Wait | Out-Null
+          $dxSetup = Get-ChildItem -Path $dxExtract -Filter "DXSETUP.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($dxSetup) {
+            Start-Process -FilePath $dxSetup.FullName -ArgumentList "/silent" -Wait | Out-Null
+          } else {
+            Start-Process -FilePath $exePath -ArgumentList "/S" -Wait | Out-Null
+          }
+          Remove-Item -Recurse -Force $dxDir -ErrorAction SilentlyContinue
+          $global:LASTEXITCODE = 0
+          exit 0
+
+      - name: Setup Python & Run Full C++ + Python Unit Tests
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+
+      - name: Run scripts/run_unit_tests.py & qa_runner tests
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r scripts/qa_runner/requirements.txt
+          $archArg = if ($env:TARGET_ARCH -eq "both") { "both" } else { $env:TARGET_ARCH }
+          $extra = if ($archArg -eq "both") { @("--require-all-arch") } else { @() }
+          python scripts/run_unit_tests.py --arch $archArg @extra --no-hardware --timeout 300
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m unittest discover -s scripts/qa_runner -p "test_*.py" -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  # ============================================================================
+  # JOB 3: All Non-Simulator UI Suites (--suite all) on Clean Windows VM
+  # ============================================================================
+  ui-all-suites:
+    name: UI All Suites (${{ matrix.arch }} / ${{ matrix.config }})
+    needs: static-and-core
+    runs-on: windows-2022
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: ${{ inputs.arch == 'both' && fromJson('["win32","x64"]') || fromJson(format('["{0}"]', inputs.arch || 'both')) }}
+        config: ${{ inputs.include_release && fromJson('["Debug","Release"]') || fromJson('["Debug"]') }}
+    env:
+      MATRIX_ARCH: ${{ matrix.arch }}
+      MATRIX_CONFIG: ${{ matrix.config }}
+      OutPut: ${{ github.workspace }}\OutPut
+      tmpProj: ${{ github.workspace }}\tmpProj
+    steps:
+      - name: Checkout Private Repository
+        uses: actions/checkout@v5
+        with:
+          repository: XAI-Medica/Remet
+          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          ref: ${{ env.TARGET_REF }}
+          fetch-depth: 10
+          lfs: false
+
+      - name: Resolve Version & Commit Metadata
+        shell: pwsh
+        run: |
+          $versionFile = "Remet Install\Version_Include_var.wxi"
+          if ((Test-Path $versionFile) -and ((Get-Content $versionFile -Raw) -match '<\?define\s+version=["'']?([^"''\s]+)["'']?\s*\?>')) {
+            $version = $matches[1]
+          } else {
+            $version = (Get-Date -Format "yyyyMMdd-HHmmss")
+          }
+          $shaShort = (git rev-parse --short=7 HEAD).Trim()
+          $safeBranch = $env:TARGET_BRANCH -replace '[^a-zA-Z0-9._-]', '-'
+          "APP_VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "REMET_SHA_SHORT=$shaShort" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "SAFE_BRANCH=$safeBranch" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Download Alpha SDK
+        shell: pwsh
+        env:
+          PRIVATE_TOKEN: ${{ secrets.PRIVATE_REPO_TOKEN }}
+        run: |
+          $release = Invoke-RestMethod -Uri "https://api.github.com/repos/$env:PRIVATE_REPO/releases/tags/alpha-sdk-v1" -Headers @{ Authorization = "Bearer $env:PRIVATE_TOKEN" }
+          $asset = $release.assets | Where-Object { $_.name -eq "Alpha_Sdk.zip" }
+          Invoke-WebRequest -Uri $asset.url -OutFile "Alpha_Sdk.zip" -Headers @{ Authorization = "Bearer $env:PRIVATE_TOKEN"; Accept = "application/octet-stream" }
+          Expand-Archive -Path Alpha_Sdk.zip -DestinationPath . -Force
+          Remove-Item Alpha_Sdk.zip -Force
+
+      - name: Download Synthetic QA Dataset (qa-dataset-v1 / GDrive)
+        shell: pwsh
+        env:
+          PRIVATE_TOKEN: ${{ secrets.PRIVATE_REPO_TOKEN }}
+        run: |
+          $datasetDir = "$env:RUNNER_TEMP\qa_dataset"
+          Remove-Item -Recurse -Force $datasetDir -ErrorAction SilentlyContinue
+          $datasetJson = ""
+          try {
+            $release = Invoke-RestMethod -Uri "https://api.github.com/repos/$env:PRIVATE_REPO/releases/tags/qa-dataset-v1" -Headers @{ Authorization = "Bearer $env:PRIVATE_TOKEN" }
+            $asset = $release.assets | Where-Object { $_.name -like "*.zip" } | Select-Object -First 1
+            if ($asset) {
+              $zipPath = "$env:RUNNER_TEMP\qa_dataset.zip"
+              Invoke-WebRequest -Uri $asset.url -OutFile $zipPath -Headers @{ Authorization = "Bearer $env:PRIVATE_TOKEN"; Accept = "application/octet-stream" }
+              New-Item -ItemType Directory -Path $datasetDir -Force | Out-Null
+              Expand-Archive -Path $zipPath -DestinationPath $datasetDir -Force
+              Remove-Item $zipPath -Force
+              $manifestCand = Get-ChildItem -Path $datasetDir -Filter "qa_dataset.json" -Recurse | Select-Object -First 1
+              if ($manifestCand) {
+                $baseDir = $manifestCand.DirectoryName
+                $obj = Get-Content $manifestCand.FullName -Raw -Encoding utf8 | ConvertFrom-Json
+                foreach ($prop in $obj.PSObject.Properties) {
+                  if ($prop.Value -is [string] -and $prop.Value -and -not [System.IO.Path]::IsPathRooted($prop.Value)) {
+                    $prop.Value = Join-Path $baseDir $prop.Value
+                  }
+                }
+                $obj | ConvertTo-Json -Depth 5 | Set-Content -Path $manifestCand.FullName -Encoding utf8
+                $datasetJson = $manifestCand.FullName
+              }
+            }
+          } catch {
+            Write-Warning "qa-dataset-v1 unavailable ($_); trying QA_DATASET_GDRIVE_ID."
+          }
+          $testDbDir = ""
+          if (Test-Path $datasetDir) {
+            $dbCand = Get-ChildItem -Path $datasetDir -Directory -Filter "*.DB" -Recurse | Select-Object -First 1
+            if ($dbCand) { $testDbDir = $dbCand.FullName }
+          }
+          if (-not $testDbDir) {
+            $testDbDir = "$env:RUNNER_TEMP\qa_dataset\QA_Synthetic.DB"
+            New-Item -ItemType Directory -Path $testDbDir -Force | Out-Null
+          }
+          "QA_DATASET_JSON=$datasetJson" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "QA_TEST_DB_DIR=$testDbDir" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Add MSBuild to PATH
+        uses: microsoft/setup-msbuild@v3
+
+      - name: Restore NuGet Packages
+        run: nuget restore Remet19.sln
+
+      - name: Build Remet (${{ matrix.arch }} / ${{ matrix.config }})
+        shell: pwsh
+        run: |
+          $plat = if ($env:MATRIX_ARCH -eq "win32") { "Win32" } else { "x64" }
+          $cfg = if ($env:MATRIX_CONFIG -eq "Release") { "Release_Remet" } else { "Debug_Remet" }
+          MSBuild.exe /m:1 Remet19.sln "/t:Clean;Build" /p:Configuration=$cfg /p:Platform=$plat /v:minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Stage Runtime DLLs & CI License
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $isWin32 = ($env:MATRIX_ARCH -eq "win32")
+          $isDebug = ($env:MATRIX_CONFIG -eq "Debug")
+          $outArch = if ($isWin32) { "Win32" } else { "x64" }
+          $vsArch = if ($isWin32) { "x86" } else { "x64" }
+          $intelArch = if ($isWin32) { "ia32" } else { "intel64" }
+          $subCfg = if ($isDebug) { "Debug" } else { "Release" }
+          $nugetSub = if ($isDebug) { "debug" } else { "release" }
+          $buildDir = "OutPut\REMET\$outArch\$subCfg"
+          $commonRemet = Join-Path $buildDir "Common Files\Remet"
+          New-Item -ItemType Directory -Path $commonRemet -Force | Out-Null
+
+          if ($isDebug) {
+            $vsBase = "${env:ProgramFiles}\Microsoft Visual Studio\2022"
+            $debugRedist = Get-ChildItem -Path $vsBase -Recurse -Directory -Filter "debug_nonredist" -ErrorAction SilentlyContinue |
+              Where-Object { $_.FullName -notmatch '\\onecore\\' } | Sort-Object FullName -Descending | Select-Object -First 1
+            foreach ($sub in @("Microsoft.VC143.DebugCRT", "Microsoft.VC143.DebugMFC", "Microsoft.VC143.DebugCXXAMP", "Microsoft.VC143.DebugOpenMP")) {
+              $srcSub = Join-Path $debugRedist.FullName "$vsArch\$sub"
+              if (Test-Path $srcSub) { Copy-Item "$srcSub\*.dll" -Destination $buildDir -Force }
+            }
+            $ucrtRegex = if ($isWin32) { '\\x86\\ucrt$' } else { '\\x64\\ucrt$' }
+            $ucrt = Get-ChildItem -Path "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Recurse -Filter "ucrtbased.dll" -ErrorAction SilentlyContinue |
+              Where-Object { $_.DirectoryName -match $ucrtRegex } | Sort-Object FullName -Descending | Select-Object -First 1
+            if ($ucrt) { Copy-Item $ucrt.FullName -Destination $buildDir -Force }
+          }
+
+          Copy-Item "Alpha_Sdk\Intel\redist\$intelArch\compiler\libiomp5md.dll" -Destination $commonRemet -Force
+          foreach ($p in @(
+            "Alpha_Sdk\NuGet.Repository\src\rmt_OpenSSL\bin\v141\$outArch\$nugetSub\dynamic\*.dll",
+            "Alpha_Sdk\NuGet.Repository\src\rmt_zlib\bin\v141\$outArch\$nugetSub\dynamic\*.dll"
+          )) {
+            if (Test-Path $p) { Copy-Item $p -Destination $buildDir -Force }
+          }
+          foreach ($p in @(
+            "Alpha_Sdk\NuGet.Repository\src\rmt_curl\bin\v141\$outArch\$nugetSub\dynamic\*.dll",
+            "Alpha_Sdk\NuGet.Repository\src\rmt_libssh2\bin\v141\$outArch\$nugetSub\dynamic\*.dll",
+            "Alpha_Sdk\NuGet.Repository\src\rmt_zlib\bin\v141\$outArch\$nugetSub\dynamic\*.dll",
+            "Alpha_Sdk\NuGet.Repository\src\rmt_openssl\bin\v141\$outArch\$nugetSub\dynamic\*.dll"
+          )) {
+            if (Test-Path $p) { Copy-Item $p -Destination $commonRemet -Force }
+          }
+
+          if ("${{ secrets.REMET_CI_LIC_B64 }}") {
+            $licBytes = [Convert]::FromBase64String("${{ secrets.REMET_CI_LIC_B64 }}")
+            [IO.File]::WriteAllBytes((Join-Path $buildDir "remet_ci.lic"), $licBytes)
+            [IO.File]::WriteAllBytes((Join-Path $commonRemet "remet_ci.lic"), $licBytes)
+            Write-Host "Staged remet_ci.lic into $buildDir and $commonRemet"
+          } else {
+            Write-Warning "REMET_CI_LIC_B64 secret not set."
+          }
+
+      - name: Install DirectX 9 Runtime (d3dx9) if Missing
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.RELEASES_REPO_TOKEN || secrets.PRIVATE_REPO_TOKEN }}
+        run: |
+          $has64 = @(Get-ChildItem "$env:WINDIR\System32\d3dx9_*.dll" -ErrorAction SilentlyContinue).Count -gt 0
+          $has32 = @(Get-ChildItem "$env:WINDIR\SysWOW64\d3dx9_*.dll" -ErrorAction SilentlyContinue).Count -gt 0
+          if ($has64 -and $has32) { exit 0 }
+          $dxDir = "$env:RUNNER_TEMP\directx9"
+          $dxExtract = "$dxDir\extracted"
+          New-Item -ItemType Directory -Path $dxExtract -Force | Out-Null
+          $exePath = "$dxDir\DirectXInstaller.exe"
+          try {
+            Invoke-WebRequest -Uri "https://github.com/XAI-Medica/remet.releases/releases/download/other-distr-v1/DirectXInstaller.exe" -OutFile $exePath -UseBasicParsing
+          } catch {
+            if ($env:GH_TOKEN) {
+              gh release download other-distr-v1 --repo XAI-Medica/remet.releases --pattern "DirectXInstaller.exe" --dir $dxDir --clobber
+              $global:LASTEXITCODE = 0
+            }
+          }
+          if (-not (Test-Path $exePath)) { Write-Error "DirectXInstaller.exe missing"; exit 1 }
+          Start-Process -FilePath $exePath -ArgumentList "/Q", "/T:`"$dxExtract`"" -Wait | Out-Null
+          $dxSetup = Get-ChildItem -Path $dxExtract -Filter "DXSETUP.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($dxSetup) {
+            Start-Process -FilePath $dxSetup.FullName -ArgumentList "/silent" -Wait | Out-Null
+          } else {
+            Start-Process -FilePath $exePath -ArgumentList "/S" -Wait | Out-Null
+          }
+          Remove-Item -Recurse -Force $dxDir -ErrorAction SilentlyContinue
+          $global:LASTEXITCODE = 0
+          exit 0
+
+      - name: Cache 32-bit AccessDatabaseEngine Redistributable
+        if: matrix.arch == 'win32'
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}\ace_cache
+          key: win32-ace-redist-v1
+
+      - name: Ensure 32-bit AccessDatabaseEngine (Win32 DB Tests)
+        if: matrix.arch == 'win32'
+        shell: pwsh
+        run: |
+          $aceKey32 = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::ClassesRoot, [Microsoft.Win32.RegistryView]::Registry32)
+          $hasAce32 = ($null -ne $aceKey32.OpenSubKey("Microsoft.ACE.OLEDB.12.0")) -or ($null -ne $aceKey32.OpenSubKey("Microsoft.ACE.OLEDB.16.0"))
+          if ($hasAce32) { exit 0 }
+          $cacheDir = "$env:RUNNER_TEMP\ace_cache"
+          New-Item -ItemType Directory -Path $cacheDir -Force | Out-Null
+          $aceExe = Join-Path $cacheDir "AccessDatabaseEngine.exe"
+          if (-not (Test-Path $aceExe) -and "${{ secrets.RCLONE_REMOTE_CONFIG_B64 }}") {
+            try {
+              Invoke-WebRequest -Uri "https://downloads.rclone.org/rclone-current-windows-amd64.zip" -OutFile "rclone_ace.zip"
+              Expand-Archive -Path rclone_ace.zip -DestinationPath "$env:RUNNER_TEMP\rclone_ace" -Force
+              Remove-Item -Force rclone_ace.zip -ErrorAction SilentlyContinue
+              $rcExe = (Get-ChildItem -Path "$env:RUNNER_TEMP\rclone_ace" -Filter "rclone.exe" -Recurse | Select-Object -First 1).FullName
+              $rcDir = "$env:USERPROFILE\.config\rclone"
+              New-Item -ItemType Directory -Path $rcDir -Force | Out-Null
+              [IO.File]::WriteAllBytes("$rcDir\rclone.conf", [Convert]::FromBase64String("${{ secrets.RCLONE_REMOTE_CONFIG_B64 }}"))
+              if ($env:ACE_X86_GDRIVE_ID) {
+                & $rcExe backend copyid gdrive: $env:ACE_X86_GDRIVE_ID "$cacheDir/"
+                $global:LASTEXITCODE = 0
+              } elseif ($env:QA_GDRIVE_ROOT_ID) {
+                $env:RCLONE_DRIVE_ROOT_FOLDER_ID = $env:QA_GDRIVE_ROOT_ID
+                & $rcExe copy "gdrive:AutoQA-Runtime/Win32/AccessDatabaseEngine.exe" "$cacheDir"
+                $global:LASTEXITCODE = 0
+                Remove-Item Env:RCLONE_DRIVE_ROOT_FOLDER_ID -ErrorAction SilentlyContinue
+              }
+              Remove-Item "$rcDir\rclone.conf" -Force -ErrorAction SilentlyContinue
+              Remove-Item -Recurse -Force "$env:RUNNER_TEMP\rclone_ace" -ErrorAction SilentlyContinue
+            } catch {
+              Write-Warning "[ACE-x86] Google Drive fetch failed: $_"
+              $global:LASTEXITCODE = 0
+            }
+          }
+          if (-not (Test-Path $aceExe)) {
+            try {
+              Invoke-WebRequest -Uri "https://download.microsoft.com/download/3/5/C/35C84C36-661A-44E6-9324-8786B8DBE231/accessdatabaseengine.exe" -OutFile $aceExe -TimeoutSec 120
+            } catch {
+              choco install -y microsoft-access-database-engine-2016 --x86 2>$null
+              $global:LASTEXITCODE = 0
+            }
+          }
+          if (Test-Path $aceExe) {
+            $p = Start-Process -FilePath $aceExe -ArgumentList "/quiet" -Wait -PassThru
+            Write-Host "[ACE-x86] Installer exit code: $($p.ExitCode)"
+            if ($p.ExitCode -in @(0, 3010)) {
+              $global:LASTEXITCODE = 0
+              exit 0
+            }
+          }
+          $global:LASTEXITCODE = 0
+          exit 0
+
+      - name: Register Synthetic Test DB in Registry (RISK-012)
+        shell: pwsh
+        run: |
+          $dbDir = $env:QA_TEST_DB_DIR
+          if (-not $dbDir) { $dbDir = "$env:RUNNER_TEMP\qa_dataset\QA_Synthetic.DB" }
+          New-Item -ItemType Directory -Path $dbDir -Force | Out-Null
+          $baseXml = Join-Path $dbDir "BaseInfo.xml"
+          if (-not (Test-Path $baseXml)) {
+            '<?xml version="1.0" encoding="utf-8"?><XMLDataDepot><Information><Name>QA Synthetic DB</Name></Information></XMLDataDepot>' | Set-Content -Path $baseXml -Encoding utf8
+          }
+          $regPath = "HKCU:\Software\STC REMET\DataBase\BaseLinks"
+          New-Item -Path $regPath -Force | Out-Null
+          $dbSettings = '<?xml version="1.0" encoding="utf-8"?><DBSettings><Type>File</Type><Name>QA Synthetic DB</Name></DBSettings>'
+          Set-ItemProperty -Path $regPath -Name $dbDir -Value $dbSettings
+          Set-ItemProperty -Path $regPath -Name "(default)" -Value $dbDir
+          "REMET_QA_TEST_DB_DIR=$dbDir" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Setup Python (${{ matrix.arch == 'win32' && 'x86' || 'x64' }})
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+          architecture: ${{ matrix.arch == 'win32' && 'x86' || 'x64' }}
+
+      - name: Install QA Runner Dependencies
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r scripts/qa_runner/requirements.txt
+
+      - name: Run All Non-Simulator UI Suites (--suite all)
+        id: run_qa
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $outDir = "$env:RUNNER_TEMP\qa_report_bundle_${{ matrix.arch }}_${{ matrix.config }}"
+          Remove-Item -Recurse -Force $outDir -ErrorAction SilentlyContinue
+          $outArch = if ($env:MATRIX_ARCH -eq "win32") { "Win32" } else { "x64" }
+          $buildDir = (Resolve-Path "OutPut\REMET\$outArch\$env:MATRIX_CONFIG").Path
+          $env:PATH = "$buildDir;$buildDir\Common Files\Remet;$buildDir\Common Files\Remet\DataBase;$env:PATH"
+
+          $psArgs = @{
+            Arch         = $env:MATRIX_ARCH
+            Config       = $env:MATRIX_CONFIG
+            Suite        = "all"
+            SweepLimit   = 25
+            Instructions = ".\QA_TEST_INSTRUCTIONS.md"
+            OutDir       = $outDir
+            TestDbDir    = $env:QA_TEST_DB_DIR
+            AllowRisky   = $true
+          }
+          if ($env:MATRIX_ARCH -eq "win32") { $psArgs.Win32Dir = $buildDir } else { $psArgs.X64Dir = $buildDir }
+          if ($env:QA_DATASET_JSON) { $psArgs.Dataset = $env:QA_DATASET_JSON }
+          if ($env:STRICT_MODE -eq "true") { $psArgs.Strict = $true }
+
+          "QA_OUT_DIR=$outDir" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          .\scripts\qa_runner\run_qa_suite.ps1 @psArgs
+          $code = $LASTEXITCODE
+          "QA_EXIT_CODE=$code" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          $verdict = "UNKNOWN"
+          $resJson = Join-Path $outDir "qa_results.json"
+          if (Test-Path $resJson) {
+            $parsed = Get-Content $resJson -Raw -Encoding utf8 | ConvertFrom-Json
+            if ($parsed.verdict) { $verdict = $parsed.verdict }
+          }
+          "QA_VERDICT=$verdict" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          if ($code -ne 0) { exit $code }
+
+      - name: Publish QA Report to GitHub Step Summary
+        if: always() && env.QA_OUT_DIR != ''
+        shell: pwsh
+        run: |
+          $reportMd = Join-Path $env:QA_OUT_DIR "QA_REPORT_DEV.md"
+          if (Test-Path $reportMd) {
+            $content = Get-Content $reportMd -Raw -Encoding utf8
+            if ($env:GITHUB_STEP_SUMMARY) {
+              [IO.File]::AppendAllText($env:GITHUB_STEP_SUMMARY, $content + "`n", (New-Object Text.UTF8Encoding($false)))
+            }
+            Get-Content $reportMd -Encoding utf8 | Select-Object -First 80 | ForEach-Object { Write-Host $_ }
+          }
+          $covMd = Join-Path $env:QA_OUT_DIR "QA_COVERAGE_REPORT.md"
+          if ((Test-Path $covMd) -and $env:GITHUB_STEP_SUMMARY) {
+            [IO.File]::AppendAllText($env:GITHUB_STEP_SUMMARY, "`n---`n" + (Get-Content $covMd -Raw -Encoding utf8), (New-Object Text.UTF8Encoding($false)))
+          }
+
+      - name: Upload QA Bundle to Private Google Drive (RISK-012)
+        if: always() && env.QA_OUT_DIR != ''
+        shell: pwsh
+        run: |
+          if (-not "${{ secrets.RCLONE_REMOTE_CONFIG_B64 }}" -or -not (Test-Path $env:QA_OUT_DIR)) {
+            Write-Warning "Skipping Google Drive upload (missing rclone config or QA_OUT_DIR)."
+            exit 0
+          }
+          Invoke-WebRequest -Uri "https://downloads.rclone.org/rclone-current-windows-amd64.zip" -OutFile "rclone_up.zip"
+          Expand-Archive -Path rclone_up.zip -DestinationPath "$env:RUNNER_TEMP\rclone_up" -Force
+          Remove-Item -Force rclone_up.zip -ErrorAction SilentlyContinue
+          $rcExe = (Get-ChildItem -Path "$env:RUNNER_TEMP\rclone_up" -Filter "rclone.exe" -Recurse | Select-Object -First 1).FullName
+          $rcDir = "$env:USERPROFILE\.config\rclone"
+          New-Item -ItemType Directory -Path $rcDir -Force | Out-Null
+          [IO.File]::WriteAllBytes("$rcDir\rclone.conf", [Convert]::FromBase64String("${{ secrets.RCLONE_REMOTE_CONFIG_B64 }}"))
+          $env:RCLONE_DRIVE_ROOT_FOLDER_ID = $env:QA_GDRIVE_ROOT_ID
+          $dateStamp = (Get-Date).ToUniversalTime().ToString("yyyyMMdd-HHmmss")
+          $destSubdir = "AutoQA-Runs/v$env:APP_VERSION/${dateStamp}_$env:SAFE_BRANCH-$env:REMET_SHA_SHORT/all-$env:MATRIX_ARCH-$env:MATRIX_CONFIG-${{ github.run_id }}"
+          & $rcExe copy "$env:QA_OUT_DIR" "gdrive:$destSubdir" --progress --checksum
+          Remove-Item Env:RCLONE_DRIVE_ROOT_FOLDER_ID -ErrorAction SilentlyContinue
+          Remove-Item "$rcDir\rclone.conf" -Force -ErrorAction SilentlyContinue
+          Remove-Item -Recurse -Force "$env:RUNNER_TEMP\rclone_up" -ErrorAction SilentlyContinue
+
+      - name: Enforce Strict QA Verdict
+        if: env.STRICT_MODE == 'true' && (steps.run_qa.outcome == 'failure' || env.QA_VERDICT == 'FAIL')
+        shell: pwsh
+        run: |
+          Write-Error "Strict mode enabled and QA Verdict=$env:QA_VERDICT (exit=$env:QA_EXIT_CODE)."
+          exit 1
+
+  # ============================================================================
+  # JOB 4: Installer Smoke Test (NEW-BUG-09 & NEW-BUG-10 Side-by-Side Check)
+  # ============================================================================
+  installer-smoke:
+    name: Installer Smoke Test (Win32 + x64 Side-by-Side)
+    if: inputs.include_installer_test == true
+    needs: static-and-core
+    runs-on: windows-2022
+    env:
+      OutPut: ${{ github.workspace }}\OutPut
+      tmpProj: ${{ github.workspace }}\tmpProj
+    steps:
+      - name: Checkout Private Repository
+        uses: actions/checkout@v5
+        with:
+          repository: XAI-Medica/Remet
+          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          ref: ${{ env.TARGET_REF }}
+          fetch-depth: 10
+          lfs: false
+
+      - name: Download Alpha SDK
+        shell: pwsh
+        env:
+          PRIVATE_TOKEN: ${{ secrets.PRIVATE_REPO_TOKEN }}
+        run: |
+          $release = Invoke-RestMethod -Uri "https://api.github.com/repos/$env:PRIVATE_REPO/releases/tags/alpha-sdk-v1" -Headers @{ Authorization = "Bearer $env:PRIVATE_TOKEN" }
+          $asset = $release.assets | Where-Object { $_.name -eq "Alpha_Sdk.zip" }
+          Invoke-WebRequest -Uri $asset.url -OutFile "Alpha_Sdk.zip" -Headers @{ Authorization = "Bearer $env:PRIVATE_TOKEN"; Accept = "application/octet-stream" }
+          Expand-Archive -Path Alpha_Sdk.zip -DestinationPath . -Force
+          Remove-Item Alpha_Sdk.zip -Force
+
+      - name: Add MSBuild to PATH
+        uses: microsoft/setup-msbuild@v3
+
+      - name: Restore NuGet Packages
+        run: nuget restore Remet19.sln
+
+      - name: Build Release_Remet & Install.sln (Win32 & x64)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          foreach ($plat in @("Win32", "x64")) {
+            MSBuild.exe /m:1 Remet19.sln "/t:Clean;Build" /p:Configuration=Release_Remet /p:Platform=$plat /v:minimal
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            MSBuild.exe /m:1 Install.sln /t:Rebuild /p:Configuration=Installer_Release /p:Platform=$plat /v:minimal
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+      - name: Silent Side-by-Side Install Verification (NEW-BUG-09 / NEW-BUG-10)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $setup64 = Get-ChildItem -Path "OutPut" -Recurse -Filter "Setup_x64.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+          $setup32 = Get-ChildItem -Path "OutPut" -Recurse -Filter "Setup_Win32.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $setup64 -or -not $setup32) {
+            Write-Error "Missing Setup_x64.exe ($setup64) or Setup_Win32.exe ($setup32)!"
+            exit 1
+          }
+          Write-Host "Installing $($setup64.FullName) /install /quiet /norestart ..."
+          $p64 = Start-Process -FilePath $setup64.FullName -ArgumentList "/install", "/quiet", "/norestart" -Wait -PassThru
+          if ($p64.ExitCode -notin @(0, 3010)) { Write-Error "Setup_x64.exe failed: $($p64.ExitCode)"; exit $p64.ExitCode }
+
+          Write-Host "Installing $($setup32.FullName) /install /quiet /norestart ..."
+          $p32 = Start-Process -FilePath $setup32.FullName -ArgumentList "/install", "/quiet", "/norestart" -Wait -PassThru
+          if ($p32.ExitCode -notin @(0, 3010)) { Write-Error "Setup_Win32.exe failed: $($p32.ExitCode)"; exit $p32.ExitCode }
+
+          $x64Dir = "${env:ProgramFiles}\Remet"
+          $x86Dir = "${env:ProgramFiles(x86)}\Remet"
+          $has64 = (Test-Path $x64Dir) -and (@(Get-ChildItem $x64Dir -Filter "*.exe" -Recurse -ErrorAction SilentlyContinue).Count -gt 0)
+          $has32 = (Test-Path $x86Dir) -and (@(Get-ChildItem $x86Dir -Filter "*.exe" -Recurse -ErrorAction SilentlyContinue).Count -gt 0)
+          Write-Host "Side-by-side install check: x64=$has64 ($x64Dir), x86=$has32 ($x86Dir)"
+          if (-not ($has64 -and $has32)) {
+            Write-Error "Side-by-side install verification failed (NEW-BUG-10 regression): x64=$has64, x86=$has32"
+            exit 1
+          }
+          if ($env:GITHUB_STEP_SUMMARY) {
+            [IO.File]::AppendAllText($env:GITHUB_STEP_SUMMARY, "### Installer Smoke Test: PASS`n- x64 installed in ``$x64Dir```n- Win32 installed in ``$x86Dir```n", (New-Object Text.UTF8Encoding($false)))
+          }
