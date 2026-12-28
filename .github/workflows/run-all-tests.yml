@@ -211,14 +211,25 @@ jobs:
         with:
           python-version: '3.11'
 
+      - name: Build RemetCore Tests (CMake) for Unified Report
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $coreBuildDir = Join-Path $env:tmpProj "RemetCore\x64"
+          cmake -S RemetCore -B $coreBuildDir -DCMAKE_BUILD_TYPE=Debug -DREMET_CORE_BUILD_SHARED=ON -DREMET_CORE_BUILD_TESTS=ON
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build $coreBuildDir --config Debug --target remet_core_tests --parallel
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Run scripts/run_unit_tests.py & qa_runner tests
         shell: pwsh
         run: |
           python -m pip install --upgrade pip
           pip install -r scripts/qa_runner/requirements.txt
           $archArg = if ($env:TARGET_ARCH -eq "both") { "both" } else { $env:TARGET_ARCH }
-          $unitArgs = @("scripts/run_unit_tests.py", "--arch", $archArg, "--no-hardware", "--timeout", "300")
+          $unitArgs = @("scripts/run_unit_tests.py", "--arch", $archArg, "--require-core", "--no-hardware", "--timeout", "300")
           if ($archArg -eq "both") { $unitArgs += "--require-all-arch" }
+          if ($env:GITHUB_STEP_SUMMARY) { $unitArgs += @("--summary", $env:GITHUB_STEP_SUMMARY) }
           python @unitArgs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -m unittest discover -s scripts/qa_runner -p "test_*.py" -v
