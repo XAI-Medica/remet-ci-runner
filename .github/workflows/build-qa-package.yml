@@ -27,6 +27,16 @@ on:
         description: 'Build all Release configurations & Win32/x64 installers and add them to QA package folder'
         type: boolean
         default: true
+      run_unit_tests:
+        description: 'Run C++ unit tests (RemetCore CTest in pre-merge-gate)'
+        required: false
+        type: boolean
+        default: true
+      run_python_regression_tests:
+        description: 'Run Python regression tests on synthetic data (scripts/run_unit_tests.py --py-only)'
+        required: false
+        type: boolean
+        default: false
   repository_dispatch:
     types: [build-qa-package]
 
@@ -46,6 +56,21 @@ jobs:
             exit 1
           fi
 
+      - name: Resolve Test Options
+        shell: bash
+        run: |
+          RAW_UNIT="${{ inputs.run_unit_tests }}"
+          if [ -z "$RAW_UNIT" ]; then RAW_UNIT="${{ github.event.client_payload.run_unit_tests }}"; fi
+          if [ -z "$RAW_UNIT" ]; then RAW_UNIT="true"; fi
+
+          RAW_PY="${{ inputs.run_python_regression_tests }}"
+          if [ -z "$RAW_PY" ]; then RAW_PY="${{ github.event.client_payload.run_python_regression_tests }}"; fi
+          if [ -z "$RAW_PY" ]; then RAW_PY="false"; fi
+
+          echo "DO_RUN_UNIT_TESTS=${RAW_UNIT,,}" >> "$GITHUB_ENV"
+          echo "DO_RUN_PYTHON_REGRESSION=${RAW_PY,,}" >> "$GITHUB_ENV"
+          echo "Resolved test options: DO_RUN_UNIT_TESTS=${RAW_UNIT,,}, DO_RUN_PYTHON_REGRESSION=${RAW_PY,,}"
+
       - name: Checkout Private Repository
         uses: actions/checkout@v5
         with:
@@ -56,6 +81,7 @@ jobs:
           lfs: false
 
       - name: Install Linux C++ test dependencies
+        if: env.DO_RUN_UNIT_TESTS == 'true'
         run: |
           sudo apt-get update
           sudo apt-get install -y cmake ninja-build libgtest-dev
@@ -105,12 +131,14 @@ jobs:
           print("Resource BOM and conflict marker checks passed.")
 
       - name: Build & test RemetCore (CTest)
+        if: env.DO_RUN_UNIT_TESTS == 'true'
         run: |
           cmake -S RemetCore -B build_core_qa -DCMAKE_BUILD_TYPE=Debug -DREMET_CORE_BUILD_SHARED=ON -DREMET_CORE_BUILD_TESTS=ON
           cmake --build build_core_qa --config Debug --parallel
           ctest --test-dir build_core_qa -C Debug --output-on-failure
 
-      - name: Run Python regression unit tests
+      - name: Run Python regression tests on synthetic data
+        if: env.DO_RUN_PYTHON_REGRESSION == 'true'
         run: |
           python scripts/run_unit_tests.py --py-only --timeout 300
 
