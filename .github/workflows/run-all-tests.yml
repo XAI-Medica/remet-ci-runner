@@ -217,8 +217,9 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r scripts/qa_runner/requirements.txt
           $archArg = if ($env:TARGET_ARCH -eq "both") { "both" } else { $env:TARGET_ARCH }
-          $extra = if ($archArg -eq "both") { @("--require-all-arch") } else { @() }
-          python scripts/run_unit_tests.py --arch $archArg @extra --no-hardware --timeout 300
+          $unitArgs = @("scripts/run_unit_tests.py", "--arch", $archArg, "--no-hardware", "--timeout", "300")
+          if ($archArg -eq "both") { $unitArgs += "--require-all-arch" }
+          python @unitArgs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -m unittest discover -s scripts/qa_runner -p "test_*.py" -v
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
