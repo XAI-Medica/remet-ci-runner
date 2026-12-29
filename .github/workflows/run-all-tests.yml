@@ -557,6 +557,11 @@ jobs:
           $dbDir = $env:QA_TEST_DB_DIR
           if (-not $dbDir) { $dbDir = "$env:RUNNER_TEMP\qa_dataset\QA_Synthetic.DB" }
           New-Item -ItemType Directory -Path $dbDir -Force | Out-Null
+          $sampleDb = "Remet Install\MergeModules\sample_database\src\database_0"
+          if ((Test-Path $sampleDb) -and -not (Test-Path (Join-Path $dbDir "Index.mdb"))) {
+            Copy-Item -Path "$sampleDb\*" -Destination $dbDir -Recurse -Force
+            Write-Host "[DB] Seeded $dbDir from $sampleDb (Index.mdb + BaseInfo.xml + 1.CLT)"
+          }
           $baseXml = Join-Path $dbDir "BaseInfo.xml"
           if (-not (Test-Path $baseXml)) {
             '<?xml version="1.0" encoding="utf-8"?><XMLDataDepot><Information><Name>QA Synthetic DB</Name></Information></XMLDataDepot>' | Set-Content -Path $baseXml -Encoding utf8
@@ -1029,6 +1034,12 @@ jobs:
           )) {
             if (Test-Path $p) { Copy-Item $p -Destination $commonRemet -Force }
           }
+          if ("${{ secrets.REMET_CI_LIC_B64 }}") {
+            $licBytes = [Convert]::FromBase64String("${{ secrets.REMET_CI_LIC_B64 }}")
+            [IO.File]::WriteAllBytes((Join-Path $buildDir "remet_ci.lic"), $licBytes)
+            [IO.File]::WriteAllBytes((Join-Path $commonRemet "remet_ci.lic"), $licBytes)
+            Write-Host "Staged remet_ci.lic into $buildDir and $commonRemet"
+          }
 
       - name: Install DirectX 9 Runtime (d3dx9) if Missing
         shell: pwsh
@@ -1121,6 +1132,11 @@ jobs:
           $dbDir = $env:QA_TEST_DB_DIR
           if (-not $dbDir) { $dbDir = "$env:RUNNER_TEMP\qa_dataset\QA_Synthetic.DB" }
           New-Item -ItemType Directory -Path $dbDir -Force | Out-Null
+          $sampleDb = "Remet Install\MergeModules\sample_database\src\database_0"
+          if ((Test-Path $sampleDb) -and -not (Test-Path (Join-Path $dbDir "Index.mdb"))) {
+            Copy-Item -Path "$sampleDb\*" -Destination $dbDir -Recurse -Force
+            Write-Host "[DB] Seeded $dbDir from $sampleDb (Index.mdb + BaseInfo.xml + 1.CLT)"
+          }
           $baseXml = Join-Path $dbDir "BaseInfo.xml"
           if (-not (Test-Path $baseXml)) {
             '<?xml version="1.0" encoding="utf-8"?><XMLDataDepot><Information><Name>QA Synthetic DB</Name></Information></XMLDataDepot>' | Set-Content -Path $baseXml -Encoding utf8
