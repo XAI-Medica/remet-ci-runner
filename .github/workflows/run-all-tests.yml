@@ -27,6 +27,10 @@ on:
         description: 'Build all Release targets + Install.sln and smoke-test silent Setup_Win32/Setup_x64 install'
         type: boolean
         default: true
+      include_sim_tests:
+        description: 'Run hardware-dependent UI tests using RemetSim emulator (private release remet-sim-v1)'
+        type: boolean
+        default: false
       strict:
         description: 'Fail UI job when overall QA verdict is FAIL'
         type: boolean
@@ -39,6 +43,7 @@ env:
   TARGET_ARCH: ${{ inputs.arch || 'both' }}
   INCLUDE_RELEASE: ${{ inputs.include_release && 'true' || 'false' }}
   INCLUDE_INSTALLER_TEST: ${{ inputs.include_installer_test && 'true' || 'false' }}
+  INCLUDE_SIM_TESTS: ${{ inputs.include_sim_tests && 'true' || 'false' }}
   STRICT_MODE: ${{ inputs.strict && 'true' || 'false' }}
   QA_GDRIVE_ROOT_ID: "11S07O-WqCpy6ZhETvp9EUFbeQY0raMAq"
   QA_DATASET_GDRIVE_ID: ${{ vars.QA_DATASET_GDRIVE_ID || '' }}
@@ -121,6 +126,15 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python RemetCore/bindings/python/test_remet_core_bindings.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Publish Static & RemetCore Summary
+        if: always()
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_STEP_SUMMARY) {
+            $msg = "### Static Checks & RemetCore: ``${{ job.status }}`` (`$env:TARGET_BRANCH` @ `$env:TARGET_REF`)"
+            [IO.File]::AppendAllText($env:GITHUB_STEP_SUMMARY, $msg + "`n", (New-Object Text.UTF8Encoding($false)))
+          }
 
   # ============================================================================
   # JOB 2: Build Debug_Remet (Win32 & x64) + All C++ GoogleTest & Python Unit Tests
@@ -234,6 +248,15 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -m unittest discover -s scripts/qa_runner -p "test_*.py" -v
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Publish Build & Unit Tests Status
+        if: always()
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_STEP_SUMMARY) {
+            $msg = "`n### Build Debug_Remet & Unit Tests Status: ``${{ job.status }}`` (arch=`$env:TARGET_ARCH`)"
+            [IO.File]::AppendAllText($env:GITHUB_STEP_SUMMARY, $msg + "`n", (New-Object Text.UTF8Encoding($false)))
+          }
 
   # ============================================================================
   # JOB 3: All Non-Simulator UI Suites (--suite all) on Clean Windows VM
@@ -711,6 +734,14 @@ jobs:
           Write-Host "=== Installer directory contents ($($setup64.DirectoryName)) ==="
           Get-ChildItem -Path $setup64.DirectoryName -Recurse -File | Select-Object FullName, Length | Format-Table -AutoSize | Out-String | Write-Host
 
+          $summaryLines = New-Object System.Collections.Generic.List[string]
+          $summaryLines.Add("### Installer Smoke Test (Single-Installation Policy)")
+          $summaryFile = Join-Path $env:RUNNER_TEMP "installer_smoke_summary.md"
+
+          function Save-SmokeSummary {
+            [IO.File]::WriteAllText($summaryFile, ($summaryLines -join "`n") + "`n", (New-Object Text.UTF8Encoding($false)))
+          }
+
           function Dump-InstallerLogs {
             param([string]$BurnLog)
             if ($BurnLog -and (Test-Path $BurnLog)) {
@@ -739,16 +770,21 @@ jobs:
               'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*'
             ) | ForEach-Object { Get-ItemProperty $_ -ErrorAction SilentlyContinue } | Where-Object { $_.DisplayName -match 'Medic@XAI Tools|MPE Tools' }
 
-            Write-Host "[$Stage] Check: x64=$($exes64.Count) EXEs ($($exes64 -join ', ')), x86=$($exes32.Count) EXEs ($($exes32 -join ', ')), ARP=$($arp.Count) ($($arp.DisplayName -join ', '))"
+            $line = "[$Stage] x64=$($exes64.Count) EXEs ($($exes64 -join ', ')), x86=$($exes32.Count) EXEs ($($exes32 -join ', ')), ARP=$($arp.Count) ($($arp.DisplayName -join ', '))"
+            Write-Host $line
 
-            $ok = $false
-            if ($ExpectedArch -eq "x64") {
-              $ok = ($exes64.Count -gt 0 -and $exes32.Count -eq 0 -and $arp.Count -eq 1)
+            $ok = if ($ExpectedArch -eq "x64") {
+              ($exes64.Count -gt 0 -and $exes32.Count -eq 0 -and $arp.Count -eq 1)
             } else {
-              $ok = ($exes32.Count -gt 0 -and $exes64.Count -eq 0 -and $arp.Count -eq 1)
+              ($exes32.Count -gt 0 -and $exes64.Count -eq 0 -and $arp.Count -eq 1)
             }
 
-            if (-not $ok) {
+            if ($ok) {
+              $summaryLines.Add("- **${Stage}:** PASS — ``$line``")
+              Save-SmokeSummary
+            } else {
+              $summaryLines.Add("- **${Stage}:** FAIL — ``$line``")
+              Save-SmokeSummary
               Dump-InstallerLogs -BurnLog $BurnLog
               Write-Error "[$Stage] Single-installation verification failed (expected $ExpectedArch only, ARP=1): x64=$($exes64.Count), x86=$($exes32.Count), ARP=$($arp.Count)"
               exit 1
@@ -760,6 +796,8 @@ jobs:
           $p64 = Start-Process -FilePath $setup64.FullName -ArgumentList "/install", "/quiet", "/norestart", "/log", $log64_1 -Wait -PassThru
           Write-Host "Setup_x64.exe (1) ExitCode=$($p64.ExitCode)"
           if ($p64.ExitCode -notin @(0, 3010)) {
+            $summaryLines.Add("- **Step 1 (Clean x64):** FAIL — ExitCode=$($p64.ExitCode)")
+            Save-SmokeSummary
             Dump-InstallerLogs -BurnLog $log64_1
             Write-Error "Setup_x64.exe (1) failed: $($p64.ExitCode)"
             exit $p64.ExitCode
@@ -771,6 +809,8 @@ jobs:
           $p32 = Start-Process -FilePath $setup32.FullName -ArgumentList "/install", "/quiet", "/norestart", "/log", $log32 -Wait -PassThru
           Write-Host "Setup_Win32.exe ExitCode=$($p32.ExitCode)"
           if ($p32.ExitCode -notin @(0, 3010)) {
+            $summaryLines.Add("- **Step 2 (x64 -> Win32):** FAIL — ExitCode=$($p32.ExitCode)")
+            Save-SmokeSummary
             Dump-InstallerLogs -BurnLog $log32
             Write-Error "Setup_Win32.exe failed: $($p32.ExitCode)"
             exit $p32.ExitCode
@@ -782,18 +822,292 @@ jobs:
           $p64_2 = Start-Process -FilePath $setup64.FullName -ArgumentList "/install", "/quiet", "/norestart", "/log", $log64_2 -Wait -PassThru
           Write-Host "Setup_x64.exe (2) ExitCode=$($p64_2.ExitCode)"
           if ($p64_2.ExitCode -notin @(0, 3010)) {
+            $summaryLines.Add("- **Step 3 (Win32 -> x64):** FAIL — ExitCode=$($p64_2.ExitCode)")
+            Save-SmokeSummary
             Dump-InstallerLogs -BurnLog $log64_2
             Write-Error "Setup_x64.exe (2) failed: $($p64_2.ExitCode)"
             exit $p64_2.ExitCode
           }
           Assert-SingleInstall -Stage "Step 3: Win32 -> x64" -ExpectedArch "x64" -BurnLog $log64_2
 
+      - name: Publish Installer Smoke Summary
+        if: always()
+        shell: pwsh
+        run: |
+          $summaryFile = Join-Path $env:RUNNER_TEMP "installer_smoke_summary.md"
           if ($env:GITHUB_STEP_SUMMARY) {
-            $msg = @(
-              "### Installer Smoke Test (Single-Installation Policy): PASS",
-              "- Step 1 (Clean x64): PASS (`x64 > 0`, `x86 = 0`, `ARP = 1`)",
-              "- Step 2 (x64 -> Win32): PASS (`x64 = 0`, `x86 > 0`, `ARP = 1`)",
-              "- Step 3 (Win32 -> x64): PASS (`x64 > 0`, `x86 = 0`, `ARP = 1`)"
-            ) -join "`n"
-            [IO.File]::AppendAllText($env:GITHUB_STEP_SUMMARY, $msg + "`n", (New-Object Text.UTF8Encoding($false)))
+            if (Test-Path $summaryFile) {
+              [IO.File]::AppendAllText($env:GITHUB_STEP_SUMMARY, (Get-Content $summaryFile -Raw -Encoding utf8), (New-Object Text.UTF8Encoding($false)))
+            } else {
+              [IO.File]::AppendAllText($env:GITHUB_STEP_SUMMARY, "### Installer Smoke Test: ``${{ job.status }}```n", (New-Object Text.UTF8Encoding($false)))
+            }
           }
+
+  # ============================================================================
+  # JOB 5: Hardware-Dependent UI Tests with RemetSim Emulator (remet-sim-v1)
+  # ============================================================================
+  ui-sim-tests:
+    name: UI Sim Tests (${{ matrix.arch }} / Debug + RemetSim)
+    if: inputs.include_sim_tests == true
+    needs: static-and-core
+    runs-on: windows-2022
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: ${{ inputs.arch == 'both' && fromJson('["win32","x64"]') || fromJson(format('["{0}"]', inputs.arch || 'both')) }}
+    env:
+      MATRIX_ARCH: ${{ matrix.arch }}
+      MATRIX_CONFIG: "Debug"
+      OutPut: ${{ github.workspace }}\OutPut
+      tmpProj: ${{ github.workspace }}\tmpProj
+    steps:
+      - name: Checkout Private Repository
+        uses: actions/checkout@v5
+        with:
+          repository: XAI-Medica/Remet
+          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          ref: ${{ env.TARGET_REF }}
+          fetch-depth: 10
+          lfs: false
+
+      - name: Resolve Version & Commit Metadata
+        shell: pwsh
+        run: |
+          $versionFile = "Remet Install\Version_Include_var.wxi"
+          if ((Test-Path $versionFile) -and ((Get-Content $versionFile -Raw) -match '<\?define\s+version=["'']?([^"''\s]+)["'']?\s*\?>')) {
+            $version = $matches[1]
+          } else {
+            $version = (Get-Date -Format "yyyyMMdd-HHmmss")
+          }
+          $shaShort = (git rev-parse --short=7 HEAD).Trim()
+          $safeBranch = $env:TARGET_BRANCH -replace '[^a-zA-Z0-9._-]', '-'
+          "APP_VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "REMET_SHA_SHORT=$shaShort" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "SAFE_BRANCH=$safeBranch" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Download Alpha SDK
+        shell: pwsh
+        env:
+          PRIVATE_TOKEN: ${{ secrets.PRIVATE_REPO_TOKEN }}
+        run: |
+          $release = Invoke-RestMethod -Uri "https://api.github.com/repos/$env:PRIVATE_REPO/releases/tags/alpha-sdk-v1" -Headers @{ Authorization = "Bearer $env:PRIVATE_TOKEN" }
+          $asset = $release.assets | Where-Object { $_.name -eq "Alpha_Sdk.zip" }
+          Invoke-WebRequest -Uri $asset.url -OutFile "Alpha_Sdk.zip" -Headers @{ Authorization = "Bearer $env:PRIVATE_TOKEN"; Accept = "application/octet-stream" }
+          Expand-Archive -Path Alpha_Sdk.zip -DestinationPath . -Force
+          Remove-Item Alpha_Sdk.zip -Force
+
+      - name: Add MSBuild to PATH
+        uses: microsoft/setup-msbuild@v3
+
+      - name: Restore NuGet Packages
+        run: nuget restore Remet19.sln
+
+      - name: Build Remet19.sln (Debug_Remet / ${{ matrix.arch }})
+        shell: pwsh
+        run: |
+          $plat = if ($env:MATRIX_ARCH -eq "win32") { "Win32" } else { "x64" }
+          MSBuild.exe /m:1 Remet19.sln "/t:Clean;Build" /p:Configuration=Debug_Remet /p:Platform=$plat /v:minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $intelArch = if ($plat -eq "Win32") { "ia32" } else { "intel64" }
+          $ompSrc = "Alpha_Sdk\Intel\redist\$intelArch\compiler\libiomp5md.dll"
+          $ompDstDir = "OutPut\REMET\$plat\Debug\Common Files\Remet"
+          if (Test-Path $ompSrc) {
+            New-Item -ItemType Directory -Force -Path $ompDstDir | Out-Null
+            Copy-Item $ompSrc $ompDstDir -Force
+          }
+
+      - name: Install DirectX 9 Runtime (d3dx9) if Missing
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.RELEASES_REPO_TOKEN || secrets.PRIVATE_REPO_TOKEN }}
+        run: |
+          $has64 = @(Get-ChildItem "$env:WINDIR\System32\d3dx9_*.dll" -ErrorAction SilentlyContinue).Count -gt 0
+          $has32 = @(Get-ChildItem "$env:WINDIR\SysWOW64\d3dx9_*.dll" -ErrorAction SilentlyContinue).Count -gt 0
+          if ($has64 -and $has32) { exit 0 }
+          $dxDir = "$env:RUNNER_TEMP\directx9"
+          $dxExtract = "$dxDir\extracted"
+          New-Item -ItemType Directory -Path $dxExtract -Force | Out-Null
+          $exePath = "$dxDir\DirectXInstaller.exe"
+          try {
+            Invoke-WebRequest -Uri "https://github.com/XAI-Medica/remet.releases/releases/download/other-distr-v1/DirectXInstaller.exe" -OutFile $exePath -UseBasicParsing
+          } catch {
+            if ($env:GH_TOKEN) {
+              gh release download other-distr-v1 --repo XAI-Medica/remet.releases --pattern "DirectXInstaller.exe" --dir $dxDir --clobber
+              $global:LASTEXITCODE = 0
+            }
+          }
+          if (Test-Path $exePath) {
+            Start-Process -FilePath $exePath -ArgumentList "/Q", "/T:`"$dxExtract`"" -Wait | Out-Null
+            $dxSetup = Get-ChildItem -Path $dxExtract -Filter "DXSETUP.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($dxSetup) {
+              Start-Process -FilePath $dxSetup.FullName -ArgumentList "/silent" -Wait | Out-Null
+            } else {
+              Start-Process -FilePath $exePath -ArgumentList "/S" -Wait | Out-Null
+            }
+          }
+          Remove-Item -Recurse -Force $dxDir -ErrorAction SilentlyContinue
+          $global:LASTEXITCODE = 0
+          exit 0
+
+      - name: Install Microsoft Access Database Engine (x86) for Win32
+        if: matrix.arch == 'win32'
+        shell: pwsh
+        run: |
+          $aceExe = "$env:RUNNER_TEMP\accessdatabaseengine.exe"
+          try {
+            Invoke-WebRequest -Uri "https://download.microsoft.com/download/3/5/C/35C84C36-661A-44E6-9324-8786B8DBE231/accessdatabaseengine.exe" -OutFile $aceExe -TimeoutSec 120
+          } catch {
+            choco install -y microsoft-access-database-engine-2016 --x86 2>$null
+            $global:LASTEXITCODE = 0
+          }
+          if (Test-Path $aceExe) {
+            $p = Start-Process -FilePath $aceExe -ArgumentList "/quiet" -Wait -PassThru
+            Write-Host "[ACE-x86] Installer exit code: $($p.ExitCode)"
+          }
+          $global:LASTEXITCODE = 0
+          exit 0
+
+      - name: Register Synthetic Test DB in Registry (RISK-012)
+        shell: pwsh
+        run: |
+          $dbDir = "$env:RUNNER_TEMP\qa_dataset\QA_Synthetic.DB"
+          New-Item -ItemType Directory -Path $dbDir -Force | Out-Null
+          $baseXml = Join-Path $dbDir "BaseInfo.xml"
+          if (-not (Test-Path $baseXml)) {
+            '<?xml version="1.0" encoding="utf-8"?><XMLDataDepot><Information><Name>QA Synthetic DB</Name></Information></XMLDataDepot>' | Set-Content -Path $baseXml -Encoding utf8
+          }
+          $regPath = "HKCU:\Software\STC REMET\DataBase\BaseLinks"
+          New-Item -Path $regPath -Force | Out-Null
+          $dbSettings = '<?xml version="1.0" encoding="utf-8"?><DBSettings><Type>File</Type><Name>QA Synthetic DB</Name></DBSettings>'
+          Set-ItemProperty -Path $regPath -Name $dbDir -Value $dbSettings
+          Set-ItemProperty -Path $regPath -Name "(default)" -Value $dbDir
+          "REMET_QA_TEST_DB_DIR=$dbDir" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "QA_TEST_DB_DIR=$dbDir" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Download & Deploy RemetSim Bundle (remet-sim-v1)
+        shell: pwsh
+        env:
+          PRIVATE_TOKEN: ${{ secrets.PRIVATE_REPO_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $simDir = Join-Path $env:RUNNER_TEMP "remet_sim"
+          $simZip = Join-Path $env:RUNNER_TEMP "remet_sim_bundle.zip"
+          Remove-Item -Recurse -Force $simDir -ErrorAction SilentlyContinue
+          $release = Invoke-RestMethod -Uri "https://api.github.com/repos/$env:PRIVATE_REPO/releases/tags/remet-sim-v1" -Headers @{ Authorization = "Bearer $env:PRIVATE_TOKEN" }
+          $asset = $release.assets | Where-Object { $_.name -eq "remet_sim_bundle.zip" } | Select-Object -First 1
+          if (-not $asset) {
+            Write-Error "Asset 'remet_sim_bundle.zip' not found in release 'remet-sim-v1' of $env:PRIVATE_REPO"
+            exit 1
+          }
+          Invoke-WebRequest -Uri $asset.url -OutFile $simZip -Headers @{ Authorization = "Bearer $env:PRIVATE_TOKEN"; Accept = "application/octet-stream" }
+          Expand-Archive -Path $simZip -DestinationPath $simDir -Force
+          Remove-Item -Force $simZip -ErrorAction SilentlyContinue
+          .\scripts\qa_runner\setup_remetsim.ps1 -SimDir $simDir -TimeoutSec 60
+
+      - name: Setup Python (${{ matrix.arch == 'win32' && 'x86' || 'x64' }})
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+          architecture: ${{ matrix.arch == 'win32' && 'x86' || 'x64' }}
+
+      - name: Install QA Runner Dependencies
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r scripts/qa_runner/requirements.txt
+
+      - name: Run QA Suites with RemetSim (-Suite all -WithSim -AllowRisky)
+        id: run_sim_qa
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $outDir = "$env:RUNNER_TEMP\qa_report_bundle_sim_${{ matrix.arch }}_Debug"
+          Remove-Item -Recurse -Force $outDir -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Path $outDir -Force | Out-Null
+          $outArch = if ($env:MATRIX_ARCH -eq "win32") { "Win32" } else { "x64" }
+          $buildDir = (Resolve-Path "OutPut\REMET\$outArch\Debug").Path
+          $env:PATH = "$buildDir;$buildDir\Common Files\Remet;$buildDir\Common Files\Remet\DataBase;$env:PATH"
+
+          $psArgs = @{
+            Arch         = $env:MATRIX_ARCH
+            Config       = "Debug"
+            Suite        = "all"
+            WithSim      = $true
+            AllowRisky   = $true
+            SweepLimit   = 25
+            Instructions = ".\QA_TEST_INSTRUCTIONS.md"
+            OutDir       = $outDir
+            TestDbDir    = $env:QA_TEST_DB_DIR
+          }
+          if ($env:MATRIX_ARCH -eq "win32") { $psArgs.Win32Dir = $buildDir } else { $psArgs.X64Dir = $buildDir }
+          if ($env:STRICT_MODE -eq "true") { $psArgs.Strict = $true }
+
+          "QA_OUT_DIR=$outDir" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          .\scripts\qa_runner\run_qa_suite.ps1 @psArgs
+          $code = $LASTEXITCODE
+          "QA_EXIT_CODE=$code" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          $verdict = "UNKNOWN"
+          $resJson = Join-Path $outDir "qa_results.json"
+          if (Test-Path $resJson) {
+            $parsed = Get-Content $resJson -Raw -Encoding utf8 | ConvertFrom-Json
+            if ($parsed.verdict) { $verdict = $parsed.verdict }
+          }
+          "QA_VERDICT=$verdict" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          if ($code -ne 0) { exit $code }
+
+      - name: Collect RemetSim Log & Publish Summary
+        if: always()
+        shell: pwsh
+        run: |
+          $outDir = $env:QA_OUT_DIR
+          if (-not $outDir) {
+            $outDir = "$env:RUNNER_TEMP\qa_report_bundle_sim_${{ matrix.arch }}_Debug"
+            New-Item -ItemType Directory -Path $outDir -Force | Out-Null
+            "QA_OUT_DIR=$outDir" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          }
+          $simLog = Join-Path $env:APPDATA "RemetSim\remetsim.log"
+          if (Test-Path $simLog) {
+            Copy-Item -Path $simLog -Destination (Join-Path $outDir "remetsim.log") -Force -ErrorAction SilentlyContinue
+          }
+          if ($env:GITHUB_STEP_SUMMARY) {
+            $reportMd = Join-Path $outDir "QA_REPORT_DEV.md"
+            if (Test-Path $reportMd) {
+              [IO.File]::AppendAllText($env:GITHUB_STEP_SUMMARY, (Get-Content $reportMd -Raw -Encoding utf8) + "`n", (New-Object Text.UTF8Encoding($false)))
+            } else {
+              [IO.File]::AppendAllText($env:GITHUB_STEP_SUMMARY, "### UI Sim Tests (${{ matrix.arch }}): ``${{ job.status }}`` (verdict=$env:QA_VERDICT, exit=$env:QA_EXIT_CODE)`n", (New-Object Text.UTF8Encoding($false)))
+            }
+            if (Test-Path $simLog) {
+              $tail = (Get-Content $simLog -Tail 40 -ErrorAction SilentlyContinue) -join "`n"
+              [IO.File]::AppendAllText($env:GITHUB_STEP_SUMMARY, "`n#### RemetSim Log Tail`n``````text`n$tail`n```````n", (New-Object Text.UTF8Encoding($false)))
+            }
+          }
+
+      - name: Upload Sim QA Bundle (with remetsim.log) to Private Google Drive (RISK-012)
+        if: always() && env.QA_OUT_DIR != ''
+        shell: pwsh
+        run: |
+          if (-not "${{ secrets.RCLONE_REMOTE_CONFIG_B64 }}" -or -not (Test-Path $env:QA_OUT_DIR)) {
+            Write-Warning "Skipping Google Drive upload (missing rclone config or QA_OUT_DIR)."
+            exit 0
+          }
+          Invoke-WebRequest -Uri "https://downloads.rclone.org/rclone-current-windows-amd64.zip" -OutFile "rclone_up.zip"
+          Expand-Archive -Path rclone_up.zip -DestinationPath "$env:RUNNER_TEMP\rclone_up" -Force
+          Remove-Item -Force rclone_up.zip -ErrorAction SilentlyContinue
+          $rcExe = (Get-ChildItem -Path "$env:RUNNER_TEMP\rclone_up" -Filter "rclone.exe" -Recurse | Select-Object -First 1).FullName
+          $rcDir = "$env:USERPROFILE\.config\rclone"
+          New-Item -ItemType Directory -Path $rcDir -Force | Out-Null
+          [IO.File]::WriteAllBytes("$rcDir\rclone.conf", [Convert]::FromBase64String("${{ secrets.RCLONE_REMOTE_CONFIG_B64 }}"))
+          $env:RCLONE_DRIVE_ROOT_FOLDER_ID = $env:QA_GDRIVE_ROOT_ID
+          $dateStamp = (Get-Date).ToUniversalTime().ToString("yyyyMMdd-HHmmss")
+          $destSubdir = "AutoQA-Runs/v$env:APP_VERSION/${dateStamp}_$env:SAFE_BRANCH-$env:REMET_SHA_SHORT/sim-$env:MATRIX_ARCH-Debug-${{ github.run_id }}"
+          & $rcExe copy "$env:QA_OUT_DIR" "gdrive:$destSubdir" --progress --checksum
+          Remove-Item Env:RCLONE_DRIVE_ROOT_FOLDER_ID -ErrorAction SilentlyContinue
+          Remove-Item "$rcDir\rclone.conf" -Force -ErrorAction SilentlyContinue
+          Remove-Item -Recurse -Force "$env:RUNNER_TEMP\rclone_up" -ErrorAction SilentlyContinue
+
+      - name: Enforce Strict Sim QA Verdict
+        if: env.STRICT_MODE == 'true' && (steps.run_sim_qa.outcome == 'failure' || env.QA_VERDICT == 'FAIL')
+        shell: pwsh
+        run: |
+          Write-Error "Strict mode enabled and Sim QA Verdict=$env:QA_VERDICT (exit=$env:QA_EXIT_CODE)."
+          exit 1
