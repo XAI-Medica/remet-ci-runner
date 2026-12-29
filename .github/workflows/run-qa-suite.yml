@@ -400,7 +400,7 @@ jobs:
 
       - name: Cache 32-bit AccessDatabaseEngine Redistributable
         if: env.TARGET_ARCH == 'win32' || env.TARGET_ARCH == 'both'
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: ${{ runner.temp }}\ace_cache
           key: win32-ace-redist-v1
