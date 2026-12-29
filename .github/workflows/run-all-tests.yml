@@ -517,6 +517,40 @@ jobs:
           $global:LASTEXITCODE = 0
           exit 0
 
+      - name: Cache 64-bit AccessDatabaseEngine Redistributable
+        if: matrix.arch == 'x64'
+        uses: actions/cache@v5
+        with:
+          path: ${{ runner.temp }}\ace_x64_cache
+          key: x64-ace-redist-v1
+
+      - name: Ensure 64-bit AccessDatabaseEngine (x64 DB Tests)
+        if: matrix.arch == 'x64'
+        shell: pwsh
+        run: |
+          $aceKey64 = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::ClassesRoot, [Microsoft.Win32.RegistryView]::Registry64)
+          $hasAce = ($null -ne $aceKey64.OpenSubKey("Microsoft.ACE.OLEDB.12.0")) -or ($null -ne $aceKey64.OpenSubKey("Microsoft.ACE.OLEDB.16.0"))
+          if ($hasAce) {
+            Write-Host "[ACE-x64] Already registered in 64-bit registry."
+            exit 0
+          }
+          $cacheDir = "$env:RUNNER_TEMP\ace_x64_cache"
+          New-Item -ItemType Directory -Path $cacheDir -Force | Out-Null
+          $aceExe = Join-Path $cacheDir "accessdatabaseengine_X64.exe"
+          if (-not (Test-Path $aceExe)) {
+            try {
+              Invoke-WebRequest -Uri "https://download.microsoft.com/download/3/5/C/35C84C36-661A-44E6-9324-8786B8DBE231/accessdatabaseengine_X64.exe" -OutFile $aceExe -TimeoutSec 120
+            } catch {
+              Write-Warning "[ACE-x64] Direct Microsoft download failed: $_"
+            }
+          }
+          if (Test-Path $aceExe) {
+            $p = Start-Process -FilePath $aceExe -ArgumentList "/quiet" -Wait -PassThru
+            Write-Host "[ACE-x64] Installer exit code: $($p.ExitCode)"
+          }
+          $global:LASTEXITCODE = 0
+          exit 0
+
       - name: Register Synthetic Test DB in Registry (RISK-012)
         shell: pwsh
         run: |
@@ -1043,6 +1077,40 @@ jobs:
           if (Test-Path $aceExe) {
             $p = Start-Process -FilePath $aceExe -ArgumentList "/quiet" -Wait -PassThru
             Write-Host "[ACE-x86] Installer exit code: $($p.ExitCode)"
+          }
+          $global:LASTEXITCODE = 0
+          exit 0
+
+      - name: Cache 64-bit AccessDatabaseEngine Redistributable
+        if: matrix.arch == 'x64'
+        uses: actions/cache@v5
+        with:
+          path: ${{ runner.temp }}\ace_x64_cache
+          key: x64-ace-redist-v1
+
+      - name: Ensure 64-bit AccessDatabaseEngine (x64 DB Tests)
+        if: matrix.arch == 'x64'
+        shell: pwsh
+        run: |
+          $aceKey64 = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::ClassesRoot, [Microsoft.Win32.RegistryView]::Registry64)
+          $hasAce = ($null -ne $aceKey64.OpenSubKey("Microsoft.ACE.OLEDB.12.0")) -or ($null -ne $aceKey64.OpenSubKey("Microsoft.ACE.OLEDB.16.0"))
+          if ($hasAce) {
+            Write-Host "[ACE-x64] Already registered in 64-bit registry."
+            exit 0
+          }
+          $cacheDir = "$env:RUNNER_TEMP\ace_x64_cache"
+          New-Item -ItemType Directory -Path $cacheDir -Force | Out-Null
+          $aceExe = Join-Path $cacheDir "accessdatabaseengine_X64.exe"
+          if (-not (Test-Path $aceExe)) {
+            try {
+              Invoke-WebRequest -Uri "https://download.microsoft.com/download/3/5/C/35C84C36-661A-44E6-9324-8786B8DBE231/accessdatabaseengine_X64.exe" -OutFile $aceExe -TimeoutSec 120
+            } catch {
+              Write-Warning "[ACE-x64] Direct Microsoft download failed: $_"
+            }
+          }
+          if (Test-Path $aceExe) {
+            $p = Start-Process -FilePath $aceExe -ArgumentList "/quiet" -Wait -PassThru
+            Write-Host "[ACE-x64] Installer exit code: $($p.ExitCode)"
           }
           $global:LASTEXITCODE = 0
           exit 0
