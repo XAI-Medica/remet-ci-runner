@@ -609,10 +609,10 @@ jobs:
           exit 1
 
   # ============================================================================
-  # JOB 4: Installer Smoke Test (NEW-BUG-09 & NEW-BUG-10 Side-by-Side Check)
+  # JOB 4: Installer Smoke Test (Single-Installation Policy — No Side-by-Side)
   # ============================================================================
   installer-smoke:
-    name: Installer Smoke Test (Win32 + x64 Side-by-Side)
+    name: Installer Smoke Test (Single-Installation Policy)
     if: inputs.include_installer_test == true
     needs: static-and-core
     runs-on: windows-2022
@@ -697,7 +697,7 @@ jobs:
           $global:LASTEXITCODE = 0
           exit 0
 
-      - name: Silent Side-by-Side Install Verification (NEW-BUG-09 / NEW-BUG-10)
+      - name: Silent Single-Installation Verification (x64 -> Win32 -> x64, No Side-by-Side)
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -707,28 +707,93 @@ jobs:
             Write-Error "Missing Setup_x64.exe ($setup64) or Setup_Win32.exe ($setup32)!"
             exit 1
           }
-          Write-Host "Installing $($setup64.FullName) /install /quiet /norestart ..."
-          $p64 = Start-Process -FilePath $setup64.FullName -ArgumentList "/install", "/quiet", "/norestart" -Wait -PassThru
-          if ($p64.ExitCode -notin @(0, 3010)) { Write-Error "Setup_x64.exe failed: $($p64.ExitCode)"; exit $p64.ExitCode }
 
-          Write-Host "Installing $($setup32.FullName) /install /quiet /norestart ..."
-          $p32 = Start-Process -FilePath $setup32.FullName -ArgumentList "/install", "/quiet", "/norestart" -Wait -PassThru
-          if ($p32.ExitCode -notin @(0, 3010)) { Write-Error "Setup_Win32.exe failed: $($p32.ExitCode)"; exit $p32.ExitCode }
+          Write-Host "=== Installer directory contents ($($setup64.DirectoryName)) ==="
+          Get-ChildItem -Path $setup64.DirectoryName -Recurse -File | Select-Object FullName, Length | Format-Table -AutoSize | Out-String | Write-Host
 
-          $x64Dir = "${env:ProgramFiles}\Remet"
-          $x86Dir = "${env:ProgramFiles(x86)}\Remet"
-          $exes64 = @(Get-ChildItem $x64Dir -Filter "*.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name)
-          $exes32 = @(Get-ChildItem $x86Dir -Filter "*.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name)
-          Write-Host "Side-by-side install check: x64=$($exes64.Count) EXEs ($($exes64 -join ', ')), x86=$($exes32.Count) EXEs ($($exes32 -join ', '))"
-          if ($exes64.Count -eq 0 -or $exes32.Count -eq 0) {
-            Write-Error "Side-by-side install verification failed (NEW-BUG-10 regression): x64=$($exes64.Count), x86=$($exes32.Count)"
-            exit 1
+          function Dump-InstallerLogs {
+            param([string]$BurnLog)
+            if ($BurnLog -and (Test-Path $BurnLog)) {
+              Write-Host "=== Burn Log Tail ($BurnLog) ==="
+              Get-Content -Path $BurnLog -Tail 120 | Write-Host
+            }
+            $cleanupLog = Join-Path $env:TEMP "RemetCleanup.log"
+            if (Test-Path $cleanupLog) {
+              Write-Host "=== RemetCleanup.log ==="
+              Get-Content -Path $cleanupLog -Tail 80 | Write-Host
+            }
           }
+
+          function Assert-SingleInstall {
+            param(
+              [string]$Stage,
+              [ValidateSet("x64","x86")][string]$ExpectedArch,
+              [string]$BurnLog
+            )
+            $x64Dir = "${env:ProgramFiles}\Remet"
+            $x86Dir = "${env:ProgramFiles(x86)}\Remet"
+            $exes64 = @(Get-ChildItem $x64Dir -Filter "*.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name)
+            $exes32 = @(Get-ChildItem $x86Dir -Filter "*.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name)
+            $arp = @(
+              'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
+              'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*'
+            ) | ForEach-Object { Get-ItemProperty $_ -ErrorAction SilentlyContinue } | Where-Object { $_.DisplayName -match 'Medic@XAI Tools|MPE Tools' }
+
+            Write-Host "[$Stage] Check: x64=$($exes64.Count) EXEs ($($exes64 -join ', ')), x86=$($exes32.Count) EXEs ($($exes32 -join ', ')), ARP=$($arp.Count) ($($arp.DisplayName -join ', '))"
+
+            $ok = $false
+            if ($ExpectedArch -eq "x64") {
+              $ok = ($exes64.Count -gt 0 -and $exes32.Count -eq 0 -and $arp.Count -eq 1)
+            } else {
+              $ok = ($exes32.Count -gt 0 -and $exes64.Count -eq 0 -and $arp.Count -eq 1)
+            }
+
+            if (-not $ok) {
+              Dump-InstallerLogs -BurnLog $BurnLog
+              Write-Error "[$Stage] Single-installation verification failed (expected $ExpectedArch only, ARP=1): x64=$($exes64.Count), x86=$($exes32.Count), ARP=$($arp.Count)"
+              exit 1
+            }
+          }
+
+          $log64_1 = Join-Path $env:RUNNER_TEMP "setup_x64_1.log"
+          Write-Host "Step 1: Installing $($setup64.FullName) /install /quiet /norestart /log $log64_1 ..."
+          $p64 = Start-Process -FilePath $setup64.FullName -ArgumentList "/install", "/quiet", "/norestart", "/log", $log64_1 -Wait -PassThru
+          Write-Host "Setup_x64.exe (1) ExitCode=$($p64.ExitCode)"
+          if ($p64.ExitCode -notin @(0, 3010)) {
+            Dump-InstallerLogs -BurnLog $log64_1
+            Write-Error "Setup_x64.exe (1) failed: $($p64.ExitCode)"
+            exit $p64.ExitCode
+          }
+          Assert-SingleInstall -Stage "Step 1: Clean x64" -ExpectedArch "x64" -BurnLog $log64_1
+
+          $log32 = Join-Path $env:RUNNER_TEMP "setup_win32.log"
+          Write-Host "Step 2: Switching x64 -> Win32 via $($setup32.FullName) /install /quiet /norestart /log $log32 ..."
+          $p32 = Start-Process -FilePath $setup32.FullName -ArgumentList "/install", "/quiet", "/norestart", "/log", $log32 -Wait -PassThru
+          Write-Host "Setup_Win32.exe ExitCode=$($p32.ExitCode)"
+          if ($p32.ExitCode -notin @(0, 3010)) {
+            Dump-InstallerLogs -BurnLog $log32
+            Write-Error "Setup_Win32.exe failed: $($p32.ExitCode)"
+            exit $p32.ExitCode
+          }
+          Assert-SingleInstall -Stage "Step 2: x64 -> Win32" -ExpectedArch "x86" -BurnLog $log32
+
+          $log64_2 = Join-Path $env:RUNNER_TEMP "setup_x64_2.log"
+          Write-Host "Step 3: Switching Win32 -> x64 via $($setup64.FullName) /install /quiet /norestart /log $log64_2 ..."
+          $p64_2 = Start-Process -FilePath $setup64.FullName -ArgumentList "/install", "/quiet", "/norestart", "/log", $log64_2 -Wait -PassThru
+          Write-Host "Setup_x64.exe (2) ExitCode=$($p64_2.ExitCode)"
+          if ($p64_2.ExitCode -notin @(0, 3010)) {
+            Dump-InstallerLogs -BurnLog $log64_2
+            Write-Error "Setup_x64.exe (2) failed: $($p64_2.ExitCode)"
+            exit $p64_2.ExitCode
+          }
+          Assert-SingleInstall -Stage "Step 3: Win32 -> x64" -ExpectedArch "x64" -BurnLog $log64_2
+
           if ($env:GITHUB_STEP_SUMMARY) {
             $msg = @(
-              "### Installer Smoke Test: PASS",
-              "- **x64 (`$x64Dir`):** $($exes64.Count) EXE(s) — ``$($exes64 -join ', ')``",
-              "- **Win32 (`$x86Dir`):** $($exes32.Count) EXE(s) — ``$($exes32 -join ', ')``"
+              "### Installer Smoke Test (Single-Installation Policy): PASS",
+              "- Step 1 (Clean x64): PASS (`x64 > 0`, `x86 = 0`, `ARP = 1`)",
+              "- Step 2 (x64 -> Win32): PASS (`x64 = 0`, `x86 > 0`, `ARP = 1`)",
+              "- Step 3 (Win32 -> x64): PASS (`x64 > 0`, `x86 = 0`, `ARP = 1`)"
             ) -join "`n"
             [IO.File]::AppendAllText($env:GITHUB_STEP_SUMMARY, $msg + "`n", (New-Object Text.UTF8Encoding($false)))
           }
