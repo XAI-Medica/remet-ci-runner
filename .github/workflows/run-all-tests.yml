@@ -458,7 +458,7 @@ jobs:
 
       - name: Cache 32-bit AccessDatabaseEngine Redistributable
         if: matrix.arch == 'win32'
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: ${{ runner.temp }}\ace_cache
           key: win32-ace-redist-v1
@@ -896,6 +896,51 @@ jobs:
           Expand-Archive -Path Alpha_Sdk.zip -DestinationPath . -Force
           Remove-Item Alpha_Sdk.zip -Force
 
+      - name: Download Synthetic QA Dataset (qa-dataset-v1)
+        shell: pwsh
+        env:
+          PRIVATE_TOKEN: ${{ secrets.PRIVATE_REPO_TOKEN }}
+        run: |
+          $datasetDir = "$env:RUNNER_TEMP\qa_dataset"
+          Remove-Item -Recurse -Force $datasetDir -ErrorAction SilentlyContinue
+          $datasetJson = ""
+          try {
+            $release = Invoke-RestMethod -Uri "https://api.github.com/repos/$env:PRIVATE_REPO/releases/tags/qa-dataset-v1" -Headers @{ Authorization = "Bearer $env:PRIVATE_TOKEN" }
+            $asset = $release.assets | Where-Object { $_.name -like "*.zip" } | Select-Object -First 1
+            if ($asset) {
+              $zipPath = "$env:RUNNER_TEMP\qa_dataset.zip"
+              Invoke-WebRequest -Uri $asset.url -OutFile $zipPath -Headers @{ Authorization = "Bearer $env:PRIVATE_TOKEN"; Accept = "application/octet-stream" }
+              New-Item -ItemType Directory -Path $datasetDir -Force | Out-Null
+              Expand-Archive -Path $zipPath -DestinationPath $datasetDir -Force
+              Remove-Item $zipPath -Force
+              $manifestCand = Get-ChildItem -Path $datasetDir -Filter "qa_dataset.json" -Recurse | Select-Object -First 1
+              if ($manifestCand) {
+                $baseDir = $manifestCand.DirectoryName
+                $obj = Get-Content $manifestCand.FullName -Raw -Encoding utf8 | ConvertFrom-Json
+                foreach ($prop in $obj.PSObject.Properties) {
+                  if ($prop.Value -is [string] -and $prop.Value -and -not [System.IO.Path]::IsPathRooted($prop.Value)) {
+                    $prop.Value = Join-Path $baseDir $prop.Value
+                  }
+                }
+                $obj | ConvertTo-Json -Depth 5 | Set-Content -Path $manifestCand.FullName -Encoding utf8
+                $datasetJson = $manifestCand.FullName
+              }
+            }
+          } catch {
+            Write-Warning "qa-dataset-v1 unavailable ($_)."
+          }
+          $testDbDir = ""
+          if (Test-Path $datasetDir) {
+            $dbCand = Get-ChildItem -Path $datasetDir -Directory -Filter "*.DB" -Recurse | Select-Object -First 1
+            if ($dbCand) { $testDbDir = $dbCand.FullName }
+          }
+          if (-not $testDbDir) {
+            $testDbDir = "$env:RUNNER_TEMP\qa_dataset\QA_Synthetic.DB"
+            New-Item -ItemType Directory -Path $testDbDir -Force | Out-Null
+          }
+          "QA_DATASET_JSON=$datasetJson" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "QA_TEST_DB_DIR=$testDbDir" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
       - name: Add MSBuild to PATH
         uses: microsoft/setup-msbuild@v3
 
@@ -908,12 +953,47 @@ jobs:
           $plat = if ($env:MATRIX_ARCH -eq "win32") { "Win32" } else { "x64" }
           MSBuild.exe /m:1 Remet19.sln "/t:Clean;Build" /p:Configuration=Debug_Remet /p:Platform=$plat /v:minimal
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $intelArch = if ($plat -eq "Win32") { "ia32" } else { "intel64" }
-          $ompSrc = "Alpha_Sdk\Intel\redist\$intelArch\compiler\libiomp5md.dll"
-          $ompDstDir = "OutPut\REMET\$plat\Debug\Common Files\Remet"
-          if (Test-Path $ompSrc) {
-            New-Item -ItemType Directory -Force -Path $ompDstDir | Out-Null
-            Copy-Item $ompSrc $ompDstDir -Force
+
+      - name: Stage Runtime DLLs (Debug CRT/OpenSSL/Intel)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $isWin32 = ($env:MATRIX_ARCH -eq "win32")
+          $outArch = if ($isWin32) { "Win32" } else { "x64" }
+          $vsArch = if ($isWin32) { "x86" } else { "x64" }
+          $intelArch = if ($isWin32) { "ia32" } else { "intel64" }
+          $buildDir = "OutPut\REMET\$outArch\Debug"
+          $commonRemet = Join-Path $buildDir "Common Files\Remet"
+          New-Item -ItemType Directory -Path $commonRemet -Force | Out-Null
+
+          $vsBase = "${env:ProgramFiles}\Microsoft Visual Studio\2022"
+          $debugRedist = Get-ChildItem -Path $vsBase -Recurse -Directory -Filter "debug_nonredist" -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -notmatch '\\onecore\\' } | Sort-Object FullName -Descending | Select-Object -First 1
+          if ($debugRedist) {
+            foreach ($sub in @("Microsoft.VC143.DebugCRT", "Microsoft.VC143.DebugMFC", "Microsoft.VC143.DebugCXXAMP", "Microsoft.VC143.DebugOpenMP")) {
+              $srcSub = Join-Path $debugRedist.FullName "$vsArch\$sub"
+              if (Test-Path $srcSub) { Copy-Item "$srcSub\*.dll" -Destination $buildDir -Force }
+            }
+          }
+          $ucrtRegex = if ($isWin32) { '\\x86\\ucrt$' } else { '\\x64\\ucrt$' }
+          $ucrt = Get-ChildItem -Path "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Recurse -Filter "ucrtbased.dll" -ErrorAction SilentlyContinue |
+            Where-Object { $_.DirectoryName -match $ucrtRegex } | Sort-Object FullName -Descending | Select-Object -First 1
+          if ($ucrt) { Copy-Item $ucrt.FullName -Destination $buildDir -Force }
+
+          Copy-Item "Alpha_Sdk\Intel\redist\$intelArch\compiler\libiomp5md.dll" -Destination $commonRemet -Force
+          foreach ($p in @(
+            "Alpha_Sdk\NuGet.Repository\src\rmt_OpenSSL\bin\v141\$outArch\debug\dynamic\*.dll",
+            "Alpha_Sdk\NuGet.Repository\src\rmt_zlib\bin\v141\$outArch\debug\dynamic\*.dll"
+          )) {
+            if (Test-Path $p) { Copy-Item $p -Destination $buildDir -Force }
+          }
+          foreach ($p in @(
+            "Alpha_Sdk\NuGet.Repository\src\rmt_curl\bin\v141\$outArch\debug\dynamic\*.dll",
+            "Alpha_Sdk\NuGet.Repository\src\rmt_libssh2\bin\v141\$outArch\debug\dynamic\*.dll",
+            "Alpha_Sdk\NuGet.Repository\src\rmt_zlib\bin\v141\$outArch\debug\dynamic\*.dll",
+            "Alpha_Sdk\NuGet.Repository\src\rmt_openssl\bin\v141\$outArch\debug\dynamic\*.dll"
+          )) {
+            if (Test-Path $p) { Copy-Item $p -Destination $commonRemet -Force }
           }
 
       - name: Install DirectX 9 Runtime (d3dx9) if Missing
@@ -970,7 +1050,8 @@ jobs:
       - name: Register Synthetic Test DB in Registry (RISK-012)
         shell: pwsh
         run: |
-          $dbDir = "$env:RUNNER_TEMP\qa_dataset\QA_Synthetic.DB"
+          $dbDir = $env:QA_TEST_DB_DIR
+          if (-not $dbDir) { $dbDir = "$env:RUNNER_TEMP\qa_dataset\QA_Synthetic.DB" }
           New-Item -ItemType Directory -Path $dbDir -Force | Out-Null
           $baseXml = Join-Path $dbDir "BaseInfo.xml"
           if (-not (Test-Path $baseXml)) {
@@ -1040,6 +1121,7 @@ jobs:
             TestDbDir    = $env:QA_TEST_DB_DIR
           }
           if ($env:MATRIX_ARCH -eq "win32") { $psArgs.Win32Dir = $buildDir } else { $psArgs.X64Dir = $buildDir }
+          if ($env:QA_DATASET_JSON) { $psArgs.Dataset = $env:QA_DATASET_JSON }
           if ($env:STRICT_MODE -eq "true") { $psArgs.Strict = $true }
 
           "QA_OUT_DIR=$outDir" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
