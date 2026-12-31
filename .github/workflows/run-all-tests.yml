@@ -59,6 +59,11 @@ jobs:
   static-and-core:
     name: Static Checks & RemetCore
     runs-on: windows-2022
+    outputs:
+      app_version: ${{ steps.meta.outputs.app_version }}
+      sha_short: ${{ steps.meta.outputs.sha_short }}
+      safe_branch: ${{ steps.meta.outputs.safe_branch }}
+      run_folder: ${{ steps.meta.outputs.run_folder }}
     steps:
       - name: Checkout Private Repository
         uses: actions/checkout@v5
@@ -68,6 +73,26 @@ jobs:
           ref: ${{ env.TARGET_REF }}
           fetch-depth: 10
           lfs: false
+
+      - name: Resolve Unified Run Folder Metadata
+        id: meta
+        shell: pwsh
+        run: |
+          $versionFile = "Remet Install\Version_Include_var.wxi"
+          if ((Test-Path $versionFile) -and ((Get-Content $versionFile -Raw) -match '<\?define\s+version=["'']?([^"''\s]+)["'']?\s*\?>')) {
+            $version = $matches[1]
+          } else {
+            $version = (Get-Date).ToUniversalTime().ToString("yyyyMMdd-HHmmss")
+          }
+          $shaShort = (git rev-parse --short=7 HEAD).Trim()
+          $safeBranch = $env:TARGET_BRANCH -replace '[^a-zA-Z0-9._-]', '-'
+          $dateUtc = (Get-Date).ToUniversalTime().ToString("yyyyMMdd")
+          $runFolder = "AutoQA-Runs/v$version/${dateUtc}_${safeBranch}-${shaShort}_run${{ github.run_id }}"
+          "app_version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "sha_short=$shaShort" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "safe_branch=$safeBranch" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "run_folder=$runFolder" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "[Meta] Unified Google Drive run folder: $runFolder"
 
       - name: Static Checks (Encodings, Merge Markers, RemetCore Registration)
         shell: pwsh
@@ -273,6 +298,8 @@ jobs:
     env:
       MATRIX_ARCH: ${{ matrix.arch }}
       MATRIX_CONFIG: ${{ matrix.config }}
+      CONFIG_SUBDIR: ${{ matrix.arch }}-${{ matrix.config == 'Release' && 'release' || 'debug' }}
+      GDRIVE_RUN_ROOT: ${{ needs.static-and-core.outputs.run_folder }}
       OutPut: ${{ github.workspace }}\OutPut
       tmpProj: ${{ github.workspace }}\tmpProj
     steps:
@@ -656,8 +683,13 @@ jobs:
           New-Item -ItemType Directory -Path $rcDir -Force | Out-Null
           [IO.File]::WriteAllBytes("$rcDir\rclone.conf", [Convert]::FromBase64String("${{ secrets.RCLONE_REMOTE_CONFIG_B64 }}"))
           $env:RCLONE_DRIVE_ROOT_FOLDER_ID = $env:QA_GDRIVE_ROOT_ID
-          $dateStamp = (Get-Date).ToUniversalTime().ToString("yyyyMMdd-HHmmss")
-          $destSubdir = "AutoQA-Runs/v$env:APP_VERSION/${dateStamp}_$env:SAFE_BRANCH-$env:REMET_SHA_SHORT/all-$env:MATRIX_ARCH-$env:MATRIX_CONFIG-${{ github.run_id }}"
+          $runRoot = $env:GDRIVE_RUN_ROOT
+          if (-not $runRoot) {
+            $dateUtc = (Get-Date).ToUniversalTime().ToString("yyyyMMdd")
+            $runRoot = "AutoQA-Runs/v$env:APP_VERSION/${dateUtc}_$env:SAFE_BRANCH-${env:REMET_SHA_SHORT}_run${{ github.run_id }}"
+          }
+          $destSubdir = "$runRoot/$env:CONFIG_SUBDIR"
+          Write-Host "[GDrive] Uploading $env:QA_OUT_DIR -> gdrive:$destSubdir"
           & $rcExe copy "$env:QA_OUT_DIR" "gdrive:$destSubdir" --progress --checksum
           Remove-Item Env:RCLONE_DRIVE_ROOT_FOLDER_ID -ErrorAction SilentlyContinue
           Remove-Item "$rcDir\rclone.conf" -Force -ErrorAction SilentlyContinue
@@ -897,6 +929,8 @@ jobs:
     env:
       MATRIX_ARCH: ${{ matrix.arch }}
       MATRIX_CONFIG: "Debug"
+      CONFIG_SUBDIR: sim-${{ matrix.arch }}-debug
+      GDRIVE_RUN_ROOT: ${{ needs.static-and-core.outputs.run_folder }}
       OutPut: ${{ github.workspace }}\OutPut
       tmpProj: ${{ github.workspace }}\tmpProj
     steps:
@@ -1167,7 +1201,9 @@ jobs:
           Invoke-WebRequest -Uri $asset.url -OutFile $simZip -Headers @{ Authorization = "Bearer $env:PRIVATE_TOKEN"; Accept = "application/octet-stream" }
           Expand-Archive -Path $simZip -DestinationPath $simDir -Force
           Remove-Item -Force $simZip -ErrorAction SilentlyContinue
-          .\scripts\qa_runner\setup_remetsim.ps1 -SimDir $simDir -TimeoutSec 60
+          $outArch = if ($env:MATRIX_ARCH -eq "win32") { "Win32" } else { "x64" }
+          $targetRemetDir = (Resolve-Path "OutPut\REMET\$outArch\Debug").Path
+          .\scripts\qa_runner\setup_remetsim.ps1 -SimDir $simDir -TargetRemetDir $targetRemetDir -TimeoutSec 60
 
       - name: Setup Python (${{ matrix.arch == 'win32' && 'x86' || 'x64' }})
         uses: actions/setup-python@v6
@@ -1264,8 +1300,13 @@ jobs:
           New-Item -ItemType Directory -Path $rcDir -Force | Out-Null
           [IO.File]::WriteAllBytes("$rcDir\rclone.conf", [Convert]::FromBase64String("${{ secrets.RCLONE_REMOTE_CONFIG_B64 }}"))
           $env:RCLONE_DRIVE_ROOT_FOLDER_ID = $env:QA_GDRIVE_ROOT_ID
-          $dateStamp = (Get-Date).ToUniversalTime().ToString("yyyyMMdd-HHmmss")
-          $destSubdir = "AutoQA-Runs/v$env:APP_VERSION/${dateStamp}_$env:SAFE_BRANCH-$env:REMET_SHA_SHORT/sim-$env:MATRIX_ARCH-Debug-${{ github.run_id }}"
+          $runRoot = $env:GDRIVE_RUN_ROOT
+          if (-not $runRoot) {
+            $dateUtc = (Get-Date).ToUniversalTime().ToString("yyyyMMdd")
+            $runRoot = "AutoQA-Runs/v$env:APP_VERSION/${dateUtc}_$env:SAFE_BRANCH-${env:REMET_SHA_SHORT}_run${{ github.run_id }}"
+          }
+          $destSubdir = "$runRoot/$env:CONFIG_SUBDIR"
+          Write-Host "[GDrive] Uploading $env:QA_OUT_DIR -> gdrive:$destSubdir"
           & $rcExe copy "$env:QA_OUT_DIR" "gdrive:$destSubdir" --progress --checksum
           Remove-Item Env:RCLONE_DRIVE_ROOT_FOLDER_ID -ErrorAction SilentlyContinue
           Remove-Item "$rcDir\rclone.conf" -Force -ErrorAction SilentlyContinue
@@ -1277,3 +1318,127 @@ jobs:
         run: |
           Write-Error "Strict mode enabled and Sim QA Verdict=$env:QA_VERDICT (exit=$env:QA_EXIT_CODE)."
           exit 1
+
+  # ============================================================================
+  # JOB 6: Aggregate QA Summary across all 6 UI configs (RISK-012: via GDrive)
+  # ============================================================================
+  qa-summary:
+    name: Aggregate QA Summary
+    if: always()
+    needs: [static-and-core, ui-all-suites, ui-sim-tests]
+    runs-on: ubuntu-latest
+    env:
+      APP_VERSION: ${{ needs.static-and-core.outputs.app_version }}
+      REMET_SHA_SHORT: ${{ needs.static-and-core.outputs.sha_short }}
+      SAFE_BRANCH: ${{ needs.static-and-core.outputs.safe_branch }}
+      GDRIVE_RUN_ROOT: ${{ needs.static-and-core.outputs.run_folder }}
+    steps:
+      - name: Checkout Private Repository (Summary Aggregator)
+        uses: actions/checkout@v5
+        with:
+          repository: XAI-Medica/Remet
+          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          ref: ${{ env.TARGET_REF }}
+          fetch-depth: 1
+          lfs: false
+
+      - name: Setup Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+
+      - name: Download Per-Config qa_results.json from Google Drive & Build QA_SUMMARY.md
+        shell: bash
+        env:
+          RCLONE_REMOTE_CONFIG_B64: ${{ secrets.RCLONE_REMOTE_CONFIG_B64 }}
+        run: |
+          set -euo pipefail
+          AGG_DIR="${RUNNER_TEMP}/qa_run_agg"
+          mkdir -p "${AGG_DIR}"
+
+          GDRIVE_URL=""
+          if [[ -n "${RCLONE_REMOTE_CONFIG_B64}" && -n "${GDRIVE_RUN_ROOT}" ]]; then
+            curl -fsSL "https://downloads.rclone.org/rclone-current-linux-amd64.zip" -o "${RUNNER_TEMP}/rclone.zip"
+            unzip -q -o "${RUNNER_TEMP}/rclone.zip" -d "${RUNNER_TEMP}/rclone_bin"
+            RCLONE_BIN="$(find "${RUNNER_TEMP}/rclone_bin" -type f -name rclone | head -n 1)"
+            chmod +x "${RCLONE_BIN}"
+
+            mkdir -p "${HOME}/.config/rclone"
+            printf '%s' "${RCLONE_REMOTE_CONFIG_B64}" | base64 -d > "${HOME}/.config/rclone/rclone.conf"
+            export RCLONE_DRIVE_ROOT_FOLDER_ID="${QA_GDRIVE_ROOT_ID}"
+
+            "${RCLONE_BIN}" copy "gdrive:${GDRIVE_RUN_ROOT}" "${AGG_DIR}" \
+              --include "**/qa_results.json" \
+              --include "**/remetsim.log" || true
+
+            GDRIVE_URL="https://drive.google.com/drive/folders/${QA_GDRIVE_ROOT_ID}"
+            STAT_JSON="$("${RCLONE_BIN}" lsjson --stat --quiet "gdrive:${GDRIVE_RUN_ROOT}" 2>/dev/null || true)"
+            if [[ -n "${STAT_JSON}" ]]; then
+              FOLDER_ID="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print(d.get("ID",""))' "${STAT_JSON}" 2>/dev/null || true)"
+              if [[ -n "${FOLDER_ID}" ]]; then
+                GDRIVE_URL="https://drive.google.com/drive/folders/${FOLDER_ID}"
+              fi
+            fi
+
+            python3 -m scripts.qa_runner.summary_aggregator \
+              --run-dir "${AGG_DIR}" \
+              --out "${AGG_DIR}/QA_SUMMARY.md" \
+              --telegram-out "${RUNNER_TEMP}/telegram_summary.html" \
+              --version "${APP_VERSION:-unknown}" \
+              --branch "${TARGET_BRANCH:-master}" \
+              --sha "${REMET_SHA_SHORT:-unknown}" \
+              --run-id "${GITHUB_RUN_ID}" \
+              --gdrive-folder "${GDRIVE_RUN_ROOT}" \
+              --gdrive-url "${GDRIVE_URL}"
+
+            "${RCLONE_BIN}" copyto "${AGG_DIR}/QA_SUMMARY.md" "gdrive:${GDRIVE_RUN_ROOT}/QA_SUMMARY.md" --checksum
+
+            unset RCLONE_DRIVE_ROOT_FOLDER_ID
+            rm -f "${HOME}/.config/rclone/rclone.conf"
+            rm -rf "${RUNNER_TEMP}/rclone.zip" "${RUNNER_TEMP}/rclone_bin"
+          else
+            echo "Warning: RCLONE_REMOTE_CONFIG_B64 or GDRIVE_RUN_ROOT missing; generating empty QA_SUMMARY.md"
+            python3 -m scripts.qa_runner.summary_aggregator \
+              --run-dir "${AGG_DIR}" \
+              --out "${AGG_DIR}/QA_SUMMARY.md" \
+              --telegram-out "${RUNNER_TEMP}/telegram_summary.html" \
+              --version "${APP_VERSION:-unknown}" \
+              --branch "${TARGET_BRANCH:-master}" \
+              --sha "${REMET_SHA_SHORT:-unknown}" \
+              --run-id "${GITHUB_RUN_ID}" \
+              --gdrive-folder "${GDRIVE_RUN_ROOT:-}"
+          fi
+
+          if [[ -n "${GITHUB_STEP_SUMMARY:-}" && -f "${AGG_DIR}/QA_SUMMARY.md" ]]; then
+            cat "${AGG_DIR}/QA_SUMMARY.md" >> "${GITHUB_STEP_SUMMARY}"
+          fi
+          cat "${AGG_DIR}/QA_SUMMARY.md"
+
+      - name: Send Telegram Digest with Unified Google Drive Link
+        if: always()
+        shell: python
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          import os, pathlib, sys, urllib.parse, urllib.request
+
+          token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+          chat_id = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+          if not token or not chat_id:
+              print("Telegram credentials not configured; skipping notification.")
+              sys.exit(0)
+
+          msg_path = pathlib.Path(os.environ.get("RUNNER_TEMP", "/tmp")) / "telegram_summary.html"
+          if not msg_path.is_file():
+              print("telegram_summary.html not found; skipping notification.")
+              sys.exit(0)
+
+          msg = msg_path.read_text(encoding="utf-8")[:4000]
+          req = urllib.request.Request(
+              f"https://api.telegram.org/bot{token}/sendMessage",
+              data=urllib.parse.urlencode({"chat_id": chat_id, "text": msg, "parse_mode": "HTML"}).encode("utf-8"),
+              method="POST",
+          )
+          with urllib.request.urlopen(req, timeout=20) as resp:
+              print("Telegram summary status:", resp.status)
